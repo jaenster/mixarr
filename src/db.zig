@@ -10,7 +10,8 @@ const SQLITE_NULL = 5;
 const OPEN_READWRITE = 0x2;
 const OPEN_CREATE = 0x4;
 const OPEN_NOMUTEX = 0x8000;
-const TRANSIENT: ?*const fn (?*anyopaque) callconv(.c) void = @ptrFromInt(std.math.maxInt(usize));
+/// SQLITE_TRANSIENT: sqlite copies the bound value.
+const TRANSIENT: isize = -1;
 
 extern fn sqlite3_open_v2(filename: [*:0]const u8, db: *?*sqlite3, flags: c_int, vfs: ?[*:0]const u8) c_int;
 extern fn sqlite3_exec(db: *sqlite3, sql: [*:0]const u8, cb: ?*anyopaque, arg: ?*anyopaque, err: ?*?[*:0]u8) c_int;
@@ -18,7 +19,7 @@ extern fn sqlite3_prepare_v2(db: *sqlite3, sql: [*]const u8, n: c_int, stmt: *?*
 extern fn sqlite3_step(s: *stmt_t) c_int;
 extern fn sqlite3_finalize(s: *stmt_t) c_int;
 extern fn sqlite3_bind_int64(s: *stmt_t, i: c_int, v: i64) c_int;
-extern fn sqlite3_bind_text(s: *stmt_t, i: c_int, v: [*]const u8, n: c_int, d: ?*const fn (?*anyopaque) callconv(.c) void) c_int;
+extern fn sqlite3_bind_text(s: *stmt_t, i: c_int, v: [*]const u8, n: c_int, d: isize) c_int;
 extern fn sqlite3_bind_null(s: *stmt_t, i: c_int) c_int;
 extern fn sqlite3_column_int64(s: *stmt_t, i: c_int) i64;
 extern fn sqlite3_column_text(s: *stmt_t, i: c_int) ?[*]const u8;

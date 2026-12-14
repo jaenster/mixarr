@@ -68,6 +68,12 @@ test {
     std.testing.refAllDecls(@import("loop.zig").Loop);
     std.testing.refAllDecls(@import("proc.zig"));
     std.testing.refAllDecls(@import("proc.zig").Proc);
+    std.testing.refAllDecls(@import("http.zig"));
+    std.testing.refAllDecls(@import("http.zig").Conn);
+    std.testing.refAllDecls(@import("http.zig").Server);
+    std.testing.refAllDecls(@import("ds.zig"));
+    std.testing.refAllDecls(@import("store.zig"));
+    std.testing.refAllDecls(@import("store.zig").Store);
     std.testing.refAllDecls(@import("db.zig").Db);
     std.testing.refAllDecls(@import("db.zig").Stmt);
 }

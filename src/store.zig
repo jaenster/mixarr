@@ -1,0 +1,414 @@
+//! Persistent state: schema and typed queries.
+const std = @import("std");
+const Db = @import("db.zig").Db;
+const media = @import("media.zig");
+const sys = @import("sys.zig");
+const A = std.mem.Allocator;
+
+const schema =
+    \\CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    \\CREATE TABLE IF NOT EXISTS profiles(
+    \\  id INTEGER PRIMARY KEY, name TEXT NOT NULL, playable TEXT NOT NULL, max_channels INTEGER NOT NULL,
+    \\  target_codec TEXT NOT NULL, target_bitrate INTEGER NOT NULL, ensure_stereo INTEGER NOT NULL,
+    \\  stereo_bitrate INTEGER NOT NULL, make_default INTEGER NOT NULL, place_first INTEGER NOT NULL);
+    \\CREATE TABLE IF NOT EXISTS instances(
+    \\  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, api_key TEXT NOT NULL,
+    \\  remote_prefix TEXT NOT NULL DEFAULT '', local_prefix TEXT NOT NULL DEFAULT '',
+    \\  profile_id INTEGER NOT NULL, auto INTEGER NOT NULL DEFAULT 1);
+    \\CREATE TABLE IF NOT EXISTS media(
+    \\  id INTEGER PRIMARY KEY, instance_id INTEGER NOT NULL, arr_item_id INTEGER NOT NULL DEFAULT 0,
+    \\  title TEXT NOT NULL, path TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
+    \\  audio TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+    \\  updated INTEGER NOT NULL);
+    \\CREATE INDEX IF NOT EXISTS media_status ON media(status);
+    \\CREATE TABLE IF NOT EXISTS jobs(
+    \\  id INTEGER PRIMARY KEY, media_id INTEGER NOT NULL, state TEXT NOT NULL, worker TEXT NOT NULL DEFAULT '',
+    \\  progress INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL,
+    \\  started INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0);
+    \\CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+;
+
+pub const Instance = struct {
+    id: i64,
+    kind: []const u8,
+    name: []const u8,
+    url: []const u8,
+    api_key: []const u8,
+    remote_prefix: []const u8,
+    local_prefix: []const u8,
+    profile_id: i64,
+    auto: bool,
+
+    pub fn isSonarr(self: Instance) bool {
+        return std.mem.eql(u8, self.kind, "sonarr");
+    }
+
+    /// Map a path as the *arr sees it to the path inside this container.
+    pub fn localPath(self: Instance, a: A, remote: []const u8) ![]const u8 {
+        if (self.remote_prefix.len == 0 or !std.mem.startsWith(u8, remote, self.remote_prefix)) return remote;
+        return std.fmt.allocPrint(a, "{s}{s}", .{ self.local_prefix, remote[self.remote_prefix.len..] });
+    }
+};
+
+pub const Media = struct {
+    id: i64,
+    instance_id: i64,
+    arr_item_id: i64,
+    title: []const u8,
+    path: []const u8,
+    status: []const u8,
+    audio: []const u8,
+    plan: []const u8,
+    note: []const u8,
+    updated: i64,
+};
+
+pub const Job = struct {
+    id: i64,
+    media_id: i64,
+    state: []const u8,
+    worker: []const u8,
+    progress: i64,
+    err: []const u8,
+    created: i64,
+    started: i64,
+    finished: i64,
+    title: []const u8,
+};
+
+pub const Store = struct {
+    db: Db,
+
+    pub fn open(path: [:0]const u8) !Store {
+        var s = Store{ .db = try Db.open(path) };
+        try s.db.exec(schema);
+        // Work interrupted by a restart is picked up again.
+        try s.db.run("UPDATE jobs SET state='queued', worker='', progress=0 WHERE state='running'", .{});
+        try s.db.run("UPDATE media SET status='probe' WHERE status='probing'", .{});
+        return s;
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub fn setting(self: *Store, a: A, key: []const u8) !?[]const u8 {
+        return self.db.text(a, "SELECT value FROM settings WHERE key=?", .{key});
+    }
+
+    pub fn setSetting(self: *Store, key: []const u8, value: []const u8) !void {
+        try self.db.run("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", .{ key, value });
+    }
+
+    /// Setting with a generated random hex default on first use.
+    pub fn secret(self: *Store, a: A, key: []const u8) ![]const u8 {
+        if (try self.setting(a, key)) |v| return v;
+        var raw: [16]u8 = undefined;
+        sys.randomBytes(&raw);
+        const hex = try std.fmt.allocPrint(a, "{x}", .{&raw});
+        try self.setSetting(key, hex);
+        return hex;
+    }
+
+    pub fn settingInt(self: *Store, a: A, key: []const u8, default: i64) !i64 {
+        const v = (try self.setting(a, key)) orelse return default;
+        return std.fmt.parseInt(i64, v, 10) catch default;
+    }
+
+    // ------------------------------------------------------------ profiles
+
+    const profile_cols = "id,name,playable,max_channels,target_codec,target_bitrate,ensure_stereo,stereo_bitrate,make_default,place_first";
+
+    fn rowProfile(a: A, st: anytype) !media.Profile {
+        return .{
+            .id = st.int(0),
+            .name = try a.dupe(u8, st.text(1)),
+            .playable = try a.dupe(u8, st.text(2)),
+            .max_channels = @intCast(st.int(3)),
+            .target_codec = try a.dupe(u8, st.text(4)),
+            .target_bitrate = @intCast(st.int(5)),
+            .ensure_stereo = st.int(6) != 0,
+            .stereo_bitrate = @intCast(st.int(7)),
+            .make_default = st.int(8) != 0,
+            .place_first = st.int(9) != 0,
+        };
+    }
+
+    pub fn profiles(self: *Store, a: A) ![]media.Profile {
+        var st = try self.db.prepare("SELECT " ++ profile_cols ++ " FROM profiles ORDER BY name", .{});
+        defer st.deinit();
+        var out: std.ArrayList(media.Profile) = .empty;
+        while (try st.step()) try out.append(a, try rowProfile(a, &st));
+        return out.items;
+    }
+
+    pub fn profile(self: *Store, a: A, id: i64) !?media.Profile {
+        var st = try self.db.prepare("SELECT " ++ profile_cols ++ " FROM profiles WHERE id=?", .{id});
+        defer st.deinit();
+        if (try st.step()) return try rowProfile(a, &st);
+        return null;
+    }
+
+    pub fn saveProfile(self: *Store, p: media.Profile) !i64 {
+        if (p.id == 0) {
+            try self.db.run("INSERT INTO profiles(name,playable,max_channels,target_codec,target_bitrate,ensure_stereo,stereo_bitrate,make_default,place_first) VALUES(?,?,?,?,?,?,?,?,?)", .{ p.name, p.playable, p.max_channels, p.target_codec, p.target_bitrate, p.ensure_stereo, p.stereo_bitrate, p.make_default, p.place_first });
+            return self.db.lastId();
+        }
+        try self.db.run("UPDATE profiles SET name=?,playable=?,max_channels=?,target_codec=?,target_bitrate=?,ensure_stereo=?,stereo_bitrate=?,make_default=?,place_first=? WHERE id=?", .{ p.name, p.playable, p.max_channels, p.target_codec, p.target_bitrate, p.ensure_stereo, p.stereo_bitrate, p.make_default, p.place_first, p.id });
+        return p.id;
+    }
+
+    pub fn deleteProfile(self: *Store, id: i64) !bool {
+        if ((try self.db.int("SELECT count(*) FROM instances WHERE profile_id=?", .{id})).? > 0) return false;
+        try self.db.run("DELETE FROM profiles WHERE id=?", .{id});
+        return true;
+    }
+
+    // ------------------------------------------------------------ instances
+
+    const inst_cols = "id,kind,name,url,api_key,remote_prefix,local_prefix,profile_id,auto";
+
+    fn rowInstance(a: A, st: anytype) !Instance {
+        return .{
+            .id = st.int(0),
+            .kind = try a.dupe(u8, st.text(1)),
+            .name = try a.dupe(u8, st.text(2)),
+            .url = try a.dupe(u8, st.text(3)),
+            .api_key = try a.dupe(u8, st.text(4)),
+            .remote_prefix = try a.dupe(u8, st.text(5)),
+            .local_prefix = try a.dupe(u8, st.text(6)),
+            .profile_id = st.int(7),
+            .auto = st.int(8) != 0,
+        };
+    }
+
+    pub fn instances(self: *Store, a: A) ![]Instance {
+        var st = try self.db.prepare("SELECT " ++ inst_cols ++ " FROM instances ORDER BY name", .{});
+        defer st.deinit();
+        var out: std.ArrayList(Instance) = .empty;
+        while (try st.step()) try out.append(a, try rowInstance(a, &st));
+        return out.items;
+    }
+
+    pub fn instance(self: *Store, a: A, id: i64) !?Instance {
+        var st = try self.db.prepare("SELECT " ++ inst_cols ++ " FROM instances WHERE id=?", .{id});
+        defer st.deinit();
+        if (try st.step()) return try rowInstance(a, &st);
+        return null;
+    }
+
+    pub fn saveInstance(self: *Store, i: Instance) !i64 {
+        if (i.id == 0) {
+            try self.db.run("INSERT INTO instances(kind,name,url,api_key,remote_prefix,local_prefix,profile_id,auto) VALUES(?,?,?,?,?,?,?,?)", .{ i.kind, i.name, i.url, i.api_key, i.remote_prefix, i.local_prefix, i.profile_id, i.auto });
+            return self.db.lastId();
+        }
+        try self.db.run("UPDATE instances SET kind=?,name=?,url=?,api_key=?,remote_prefix=?,local_prefix=?,profile_id=?,auto=? WHERE id=?", .{ i.kind, i.name, i.url, i.api_key, i.remote_prefix, i.local_prefix, i.profile_id, i.auto, i.id });
+        return i.id;
+    }
+
+    pub fn deleteInstance(self: *Store, id: i64) !void {
+        try self.db.run("DELETE FROM jobs WHERE media_id IN (SELECT id FROM media WHERE instance_id=?)", .{id});
+        try self.db.run("DELETE FROM media WHERE instance_id=?", .{id});
+        try self.db.run("DELETE FROM instances WHERE id=?", .{id});
+    }
+
+    // ------------------------------------------------------------ media
+
+    const media_cols = "id,instance_id,arr_item_id,title,path,status,audio,plan,note,updated";
+
+    fn rowMedia(a: A, st: anytype) !Media {
+        return .{
+            .id = st.int(0),
+            .instance_id = st.int(1),
+            .arr_item_id = st.int(2),
+            .title = try a.dupe(u8, st.text(3)),
+            .path = try a.dupe(u8, st.text(4)),
+            .status = try a.dupe(u8, st.text(5)),
+            .audio = try a.dupe(u8, st.text(6)),
+            .plan = try a.dupe(u8, st.text(7)),
+            .note = try a.dupe(u8, st.text(8)),
+            .updated = st.int(9),
+        };
+    }
+
+    pub fn mediaById(self: *Store, a: A, id: i64) !?Media {
+        var st = try self.db.prepare("SELECT " ++ media_cols ++ " FROM media WHERE id=?", .{id});
+        defer st.deinit();
+        if (try st.step()) return try rowMedia(a, &st);
+        return null;
+    }
+
+    pub fn mediaByPath(self: *Store, a: A, path: []const u8) !?Media {
+        var st = try self.db.prepare("SELECT " ++ media_cols ++ " FROM media WHERE path=?", .{path});
+        defer st.deinit();
+        if (try st.step()) return try rowMedia(a, &st);
+        return null;
+    }
+
+    /// Insert or refresh a media row; returns its id. Keeps it out of the way of a running job.
+    pub fn upsertMedia(self: *Store, instance_id: i64, arr_item_id: i64, title: []const u8, path: []const u8, status: []const u8, note: []const u8) !i64 {
+        try self.db.run(
+            \\INSERT INTO media(instance_id,arr_item_id,title,path,status,note,updated) VALUES(?,?,?,?,?,?,?)
+            \\ON CONFLICT(path) DO UPDATE SET instance_id=excluded.instance_id, arr_item_id=excluded.arr_item_id,
+            \\  title=excluded.title, note=excluded.note, updated=excluded.updated,
+            \\  status=CASE WHEN media.status IN ('queued','processing') THEN media.status ELSE excluded.status END
+        , .{ instance_id, arr_item_id, title, path, status, note, sys.nowSec() });
+        return (try self.db.int("SELECT id FROM media WHERE path=?", .{path})).?;
+    }
+
+    pub fn setMediaStatus(self: *Store, id: i64, status: []const u8, note: []const u8) !void {
+        try self.db.run("UPDATE media SET status=?, note=?, updated=? WHERE id=?", .{ status, note, sys.nowSec(), id });
+    }
+
+    pub fn setMediaProbe(self: *Store, id: i64, status: []const u8, audio: []const u8, plan: []const u8, note: []const u8) !void {
+        try self.db.run("UPDATE media SET status=?, audio=?, plan=?, note=?, updated=? WHERE id=?", .{ status, audio, plan, note, sys.nowSec(), id });
+    }
+
+    pub fn deleteMediaByPath(self: *Store, path: []const u8) !void {
+        try self.db.run("DELETE FROM jobs WHERE state='queued' AND media_id IN (SELECT id FROM media WHERE path=?)", .{path});
+        try self.db.run("DELETE FROM media WHERE path=? AND status NOT IN ('processing')", .{path});
+    }
+
+    pub fn renameMedia(self: *Store, old: []const u8, new: []const u8) !void {
+        try self.db.run("UPDATE OR REPLACE media SET path=?, updated=? WHERE path=?", .{ new, sys.nowSec(), old });
+    }
+
+    /// Next media row waiting for a probe.
+    pub fn nextProbe(self: *Store, a: A) !?Media {
+        var st = try self.db.prepare("SELECT " ++ media_cols ++ " FROM media WHERE status='probe' ORDER BY updated DESC LIMIT 1", .{});
+        defer st.deinit();
+        if (try st.step()) return try rowMedia(a, &st);
+        return null;
+    }
+
+    pub const MediaFilter = enum { all, needs, queued, ok, @"error" };
+
+    fn filterSql(f: MediaFilter) []const u8 {
+        return switch (f) {
+            .all => "1=1",
+            .needs => "status IN ('needs')",
+            .queued => "status IN ('queued','processing','probe','probing')",
+            .ok => "status IN ('ok','done')",
+            .@"error" => "status IN ('error','skipped')",
+        };
+    }
+
+    pub fn mediaPage(self: *Store, a: A, f: MediaFilter, search: []const u8, offset: i64, limit: i64) ![]Media {
+        const like = try std.fmt.allocPrint(a, "%{s}%", .{search});
+        const sql = try std.fmt.allocPrint(a, "SELECT " ++ media_cols ++ " FROM media WHERE {s} AND title LIKE ? ORDER BY title LIMIT ? OFFSET ?", .{filterSql(f)});
+        var st = try self.db.prepare(sql, .{ like, limit, offset });
+        defer st.deinit();
+        var out: std.ArrayList(Media) = .empty;
+        while (try st.step()) try out.append(a, try rowMedia(a, &st));
+        return out.items;
+    }
+
+    pub fn mediaCount(self: *Store, a: A, f: MediaFilter, search: []const u8) !i64 {
+        const like = try std.fmt.allocPrint(a, "%{s}%", .{search});
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) FROM media WHERE {s} AND title LIKE ?", .{filterSql(f)});
+        return (try self.db.int(sql, .{like})).?;
+    }
+
+    // ------------------------------------------------------------ jobs
+
+    const job_cols = "j.id,j.media_id,j.state,j.worker,j.progress,j.error,j.created,j.started,j.finished,m.title";
+
+    fn rowJob(a: A, st: anytype) !Job {
+        return .{
+            .id = st.int(0),
+            .media_id = st.int(1),
+            .state = try a.dupe(u8, st.text(2)),
+            .worker = try a.dupe(u8, st.text(3)),
+            .progress = st.int(4),
+            .err = try a.dupe(u8, st.text(5)),
+            .created = st.int(6),
+            .started = st.int(7),
+            .finished = st.int(8),
+            .title = try a.dupe(u8, st.text(9)),
+        };
+    }
+
+    pub fn enqueueJob(self: *Store, media_id: i64) !void {
+        if ((try self.db.int("SELECT count(*) FROM jobs WHERE media_id=? AND state IN ('queued','running')", .{media_id})).? > 0) return;
+        try self.db.run("INSERT INTO jobs(media_id,state,created) VALUES(?, 'queued', ?)", .{ media_id, sys.nowSec() });
+        try self.setMediaStatus(media_id, "queued", "");
+    }
+
+    pub fn activeJobs(self: *Store, a: A) ![]Job {
+        var st = try self.db.prepare("SELECT " ++ job_cols ++ " FROM jobs j JOIN media m ON m.id=j.media_id WHERE j.state IN ('queued','running') ORDER BY j.state DESC, j.id", .{});
+        defer st.deinit();
+        var out: std.ArrayList(Job) = .empty;
+        while (try st.step()) try out.append(a, try rowJob(a, &st));
+        return out.items;
+    }
+
+    pub fn history(self: *Store, a: A, limit: i64) ![]Job {
+        var st = try self.db.prepare("SELECT " ++ job_cols ++ " FROM jobs j JOIN media m ON m.id=j.media_id WHERE j.state IN ('done','failed','cancelled') ORDER BY j.finished DESC LIMIT ?", .{limit});
+        defer st.deinit();
+        var out: std.ArrayList(Job) = .empty;
+        while (try st.step()) try out.append(a, try rowJob(a, &st));
+        return out.items;
+    }
+
+    pub fn nextQueuedJob(self: *Store, a: A) !?Job {
+        var st = try self.db.prepare("SELECT " ++ job_cols ++ " FROM jobs j JOIN media m ON m.id=j.media_id WHERE j.state='queued' ORDER BY j.id LIMIT 1", .{});
+        defer st.deinit();
+        if (try st.step()) return try rowJob(a, &st);
+        return null;
+    }
+
+    pub fn jobStarted(self: *Store, id: i64, worker: []const u8) !void {
+        try self.db.run("UPDATE jobs SET state='running', worker=?, started=?, progress=0, error='' WHERE id=?", .{ worker, sys.nowSec(), id });
+    }
+
+    pub fn jobProgress(self: *Store, id: i64, permille: i64) !void {
+        try self.db.run("UPDATE jobs SET progress=? WHERE id=?", .{ permille, id });
+    }
+
+    pub fn jobFinished(self: *Store, id: i64, state: []const u8, err: []const u8) !void {
+        try self.db.run("UPDATE jobs SET state=?, error=?, finished=?, progress=CASE WHEN ?='done' THEN 1000 ELSE progress END WHERE id=?", .{ state, err, sys.nowSec(), state, id });
+    }
+
+    pub fn retryJob(self: *Store, id: i64) !void {
+        const mid = (try self.db.int("SELECT media_id FROM jobs WHERE id=?", .{id})) orelse return;
+        try self.enqueueJob(mid);
+    }
+
+    pub fn cancelQueued(self: *Store, id: i64) !void {
+        const mid = (try self.db.int("SELECT media_id FROM jobs WHERE id=? AND state='queued'", .{id})) orelse return;
+        try self.db.run("UPDATE jobs SET state='cancelled', finished=? WHERE id=?", .{ sys.nowSec(), id });
+        try self.setMediaStatus(mid, "needs", "cancelled");
+    }
+
+    pub fn counts(self: *Store) !struct { queued: i64, running: i64, needs: i64, errors: i64 } {
+        return .{
+            .queued = (try self.db.int("SELECT count(*) FROM jobs WHERE state='queued'", .{})).?,
+            .running = (try self.db.int("SELECT count(*) FROM jobs WHERE state='running'", .{})).?,
+            .needs = (try self.db.int("SELECT count(*) FROM media WHERE status='needs'", .{})).?,
+            .errors = (try self.db.int("SELECT count(*) FROM media WHERE status='error'", .{})).?,
+        };
+    }
+};
+
+test "store roundtrip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Store.open(":memory:");
+    var p = media.findPreset("lg-2025").?.profile;
+    p.id = try s.saveProfile(p);
+    const iid = try s.saveInstance(.{ .id = 0, .kind = "radarr", .name = "Radarr", .url = "http://radarr:7878", .api_key = "k", .remote_prefix = "/movies", .local_prefix = "/media/lib/movies", .profile_id = p.id, .auto = true });
+    const inst = (try s.instance(a, iid)).?;
+    try std.testing.expectEqualStrings("/media/lib/movies/X (2020)/x.mkv", try inst.localPath(a, "/movies/X (2020)/x.mkv"));
+    const mid = try s.upsertMedia(iid, 5, "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", "");
+    try std.testing.expectEqual(mid, try s.upsertMedia(iid, 5, "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", ""));
+    try s.enqueueJob(mid);
+    try s.enqueueJob(mid);
+    try std.testing.expectEqual(@as(usize, 1), (try s.activeJobs(a)).len);
+    // A webhook during processing must not reset the status.
+    try s.setMediaStatus(mid, "processing", "");
+    _ = try s.upsertMedia(iid, 5, "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", "");
+    try std.testing.expectEqualStrings("processing", (try s.mediaById(a, mid)).?.status);
+    try std.testing.expect(!(try s.deleteProfile(p.id)));
+    const k1 = try s.secret(a, "api_key");
+    try std.testing.expectEqualStrings(k1, try s.secret(a, "api_key"));
+    try std.testing.expectEqual(@as(usize, 32), k1.len);
+}
