@@ -296,9 +296,10 @@ fn itemPage(h: *H, app: *App, q: Params) !void {
     }
     h.raw("</div>");
     if (files.len == 0) return h.raw("<div class=\"empty\">No files known for this item.</div>");
+    const has_servers = (try app.store.servers(a)).len > 0;
     if (!inst.isSonarr()) {
         h.raw("<table class=\"grid\"><thead><tr><th>File</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
-        for (files) |m| try fileRow(h, m, shortTitle(m.title, title), false);
+        for (files) |m| try fileRow(h, m, shortTitle(m.title, title), false, has_servers);
         h.raw("</tbody></table>");
         return;
     }
@@ -333,13 +334,13 @@ fn itemPage(h: *H, app: *App, q: Params) !void {
             post(h, try std.fmt.bufPrint(&buf, "/act/group/{d}/{d}/season/{d}/process", .{ q.inst, q.item, season }), "Process season", "", null);
         }
         h.raw("</summary><table class=\"grid episodes\"><thead><tr><th class=\"num\">#</th><th>Title</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
-        for (eps) |m| try fileRow(h, m, if (m.ep_title.len > 0) m.ep_title else shortTitle(m.title, title), true);
+        for (eps) |m| try fileRow(h, m, if (m.ep_title.len > 0) m.ep_title else shortTitle(m.title, title), true, has_servers);
         h.raw("</tbody></table></details>");
         i = j;
     }
 }
 
-fn fileRow(h: *H, m: store_mod.Media, label: []const u8, episode: bool) !void {
+fn fileRow(h: *H, m: store_mod.Media, label: []const u8, episode: bool, has_servers: bool) !void {
     h.raw("<tr>");
     if (episode) h.wrap("<td class=\"num\">", m.ep_label, "</td>");
     h.wrap("<td class=\"title\" title=\"", m.path, "\">");
@@ -353,6 +354,7 @@ fn fileRow(h: *H, m: store_mod.Media, label: []const u8, episode: bool) !void {
     var buf: [64]u8 = undefined;
     if (std.mem.eql(u8, m.status, "needs") or std.mem.eql(u8, m.status, "error")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/process", .{m.id}), "Process", "", null);
     if (!std.mem.eql(u8, m.status, "processing") and !std.mem.eql(u8, m.status, "queued")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/rescan", .{m.id}), "Rescan", "ghost", null);
+    if (std.mem.eql(u8, m.status, "ok") and has_servers) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/notify", .{m.id}), "Refresh media servers", "ghost", null);
     h.raw("</td></tr>");
 }
 

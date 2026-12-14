@@ -7,6 +7,7 @@ const hclient = @import("hclient.zig");
 const store = @import("store.zig");
 
 const A = std.mem.Allocator;
+const log = std.log.scoped(.mserver);
 
 pub const kinds = [_][]const u8{ "emby", "jellyfin", "plex" };
 
@@ -105,10 +106,42 @@ pub fn rescanFile(loop: *lp.Loop, gpa: A, srv: store.Store.Server, path: []const
         // Plex scans per library section: find the section holding the file first.
         return c.get("GET", "/library/sections", null, onPlexSections);
     }
-    var body: std.Io.Writer.Allocating = .init(a);
-    std.json.Stringify.value(.{ .Updates = &[_]struct { Path: []const u8, UpdateType: []const u8 }{.{ .Path = c.path, .UpdateType = "Modified" }} }, .{}, &body.writer) catch return c.finish(false, "oom");
-    const p = std.fmt.allocPrint(a, "{s}/Library/Media/Updated", .{apiBase(srv.kind)}) catch return c.finish(false, "oom");
-    c.get("POST", p, body.written(), onRescanned);
+    // Emby/Jellyfin: find the item by its exact path and refresh it, which re-probes the
+    // streams. "Library/Media/Updated" alone is accepted but does not reliably re-probe.
+    const p = std.fmt.allocPrint(a, "{s}/Items?Recursive=true&Fields=Path&Path={s}", .{ apiBase(srv.kind), urlEncode(a, c.path) }) catch return c.finish(false, "oom");
+    c.get("GET", p, null, onItemFound);
+}
+
+fn onItemFound(ctx: *anyopaque, status: u16, body: []const u8) void {
+    const c: *Call = @ptrCast(@alignCast(ctx));
+    const a = c.arena.allocator();
+    const id: ?[]const u8 = blk: {
+        if (status != 200) break :blk null;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch break :blk null;
+        const items = field(v, "Items");
+        if (items != .array or items.array.items.len != 1) break :blk null;
+        const f = field(items.array.items[0], "Id");
+        break :blk if (f == .string) f.string else null;
+    };
+    if (id) |item| {
+        const p = std.fmt.allocPrint(a, "{s}/Items/{s}/Refresh", .{ apiBase(c.srv.kind), item }) catch return c.finish(false, "oom");
+        log.info("{s}: refreshing item {s}", .{ c.srv.name, item });
+        return c.get("POST", p, null, onRescanned);
+    }
+    // Not found as exactly one item (new file, or the server cannot filter by path): report the change instead.
+    log.info("{s}: no single item for this path, reporting a file change", .{c.srv.name});
+    var out: std.Io.Writer.Allocating = .init(a);
+    std.json.Stringify.value(.{ .Updates = &[_]struct { Path: []const u8, UpdateType: []const u8 }{.{ .Path = c.path, .UpdateType = "Modified" }} }, .{}, &out.writer) catch return c.finish(false, "oom");
+    const p = std.fmt.allocPrint(a, "{s}/Library/Media/Updated", .{apiBase(c.srv.kind)}) catch return c.finish(false, "oom");
+    c.get("POST", p, out.written(), onRescanned);
+}
+
+fn urlEncode(a: A, s: []const u8) []const u8 {
+    var q: std.ArrayList(u8) = .empty;
+    for (s) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '-' or ch == '_' or ch == '.') q.append(a, ch) catch {} else q.print(a, "%{X:0>2}", .{ch}) catch {};
+    }
+    return q.items;
 }
 
 fn onPlexSections(ctx: *anyopaque, status: u16, body: []const u8) void {
@@ -117,11 +150,7 @@ fn onPlexSections(ctx: *anyopaque, status: u16, body: []const u8) void {
     const a = c.arena.allocator();
     const key = plexSectionFor(a, body, c.path) catch null orelse return c.finish(false, "no Plex library contains this path (check the path mapping)");
     const dir = std.fs.path.dirname(c.path) orelse c.path;
-    var q: std.ArrayList(u8) = .empty;
-    for (dir) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '-' or ch == '_' or ch == '.') q.append(a, ch) catch {} else q.print(a, "%{X:0>2}", .{ch}) catch {};
-    }
-    const p = std.fmt.allocPrint(a, "/library/sections/{s}/refresh?path={s}", .{ key, q.items }) catch return c.finish(false, "oom");
+    const p = std.fmt.allocPrint(a, "/library/sections/{s}/refresh?path={s}", .{ key, urlEncode(a, dir) }) catch return c.finish(false, "oom");
     c.get("GET", p, null, onRescanned);
 }
 
@@ -184,4 +213,5 @@ test "path mapping and plex section lookup" {
     try std.testing.expectEqualStrings("2", (try plexSectionFor(a, sections, "/data/movies-4k/A/a.mkv")).?);
     try std.testing.expectEqualStrings("1", (try plexSectionFor(a, sections, "/data/movies/A/a.mkv")).?);
     try std.testing.expect((try plexSectionFor(a, sections, "/data/moviesX/a.mkv")) == null);
+    try std.testing.expectEqualStrings("/a%20b/%5BX%5D.mkv", urlEncode(a, "/a b/[X].mkv"));
 }

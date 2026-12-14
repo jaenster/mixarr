@@ -312,6 +312,11 @@ pub const App = struct {
         } else if (is(obj, "instance") and is(verb, "delete")) {
             try self.store.deleteInstance(id);
             self.notify(.settings);
+        } else if (is(obj, "media") and is(verb, "notify")) {
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena.deinit();
+            const m = (try self.store.mediaById(arena.allocator(), id)) orelse return;
+            self.notifyServers(m.path);
         } else if (is(obj, "server") and is(verb, "test")) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
