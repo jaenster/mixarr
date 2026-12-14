@@ -66,6 +66,8 @@ test {
     std.testing.refAllDecls(@import("db.zig"));
     std.testing.refAllDecls(@import("media.zig"));
     std.testing.refAllDecls(@import("loop.zig").Loop);
+    std.testing.refAllDecls(@import("proc.zig"));
+    std.testing.refAllDecls(@import("proc.zig").Proc);
     std.testing.refAllDecls(@import("db.zig").Db);
     std.testing.refAllDecls(@import("db.zig").Stmt);
 }
