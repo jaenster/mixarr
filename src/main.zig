@@ -7,7 +7,8 @@ const worker = @import("worker.zig");
 const usage =
     \\mixarr - adds the audio tracks your devices can play
     \\
-    \\  mixarr serve     controller + web UI      (MIXARR_DATA=/config, MIXARR_HTTP_PORT=7880, MIXARR_WORKER_PORT=7881)
+    \\  mixarr serve     controller + web UI      (MIXARR_DATA=/config, MIXARR_HTTP_PORT=7880, MIXARR_WORKER_PORT=7881,
+    \\                   MIXARR_WEBHOOK_BASE=http://mixarr:7880, MIXARR_WORKER_ADDR=host:port shown in the UI)
     \\  mixarr worker    remote encoder           (MIXARR_CONTROLLER=host:7881, MIXARR_TOKEN, MIXARR_SLOTS=1, MIXARR_NAME)
     \\  mixarr plan <preset> <file> < ffprobe.json    dry run: print plan and ffmpeg commands
     \\
@@ -41,6 +42,8 @@ pub fn main(init: std.process.Init) !void {
         const gpa = std.heap.c_allocator;
         const app = try a.create(App);
         try app.init(gpa, db_path, http_port, worker_port);
+        app.webhook_base = std.mem.trimEnd(u8, env(init, "MIXARR_WEBHOOK_BASE", ""), "/");
+        app.worker_addr = env(init, "MIXARR_WORKER_ADDR", "");
         std.log.info("mixarr listening on :{d} (web) and :{d} (workers), data in {s}", .{ http_port, worker_port, data });
         app.loop.run();
     } else if (std.mem.eql(u8, cmd, "worker")) {

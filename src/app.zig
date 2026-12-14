@@ -34,6 +34,10 @@ pub const App = struct {
     server: http.Server = undefined,
     runner: jobs.Runner = undefined,
     worker_port: u16,
+    /// Base URL the *arrs use for webhooks (e.g. in-cluster service); empty = derive from the Host header.
+    webhook_base: []const u8 = "",
+    /// host:port remote workers dial; empty = derive from the Host header and worker port.
+    worker_addr: []const u8 = "",
     dirty: std.EnumSet(Topic) = .empty,
     probing: u32 = 0,
     /// Last test/backfill message per instance (in memory only).

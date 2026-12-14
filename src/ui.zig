@@ -294,8 +294,11 @@ fn workers(h: *H, app: *App, host: []const u8) !void {
     h.raw("</tbody></table>");
     const token = try app.store.secret(a, "worker_token");
     h.raw("<section class=\"card\"><h2>Add a remote worker</h2><p>Workers dial in to this server and only ever receive the audio track to encode, so they need no access to your media share. Each slot is one parallel job.</p><pre>docker run -d --name mixarr-worker --restart unless-stopped \\\n  -e MIXARR_CONTROLLER=");
-    h.esc(hostOnly(host));
-    h.f(":{d} \\\n  -e MIXARR_TOKEN={s} \\\n  -e MIXARR_SLOTS=2 \\\n  mixarr worker</pre></section>", .{ app.worker_port, token });
+    if (app.worker_addr.len > 0) h.esc(app.worker_addr) else {
+        h.esc(hostOnly(host));
+        h.f(":{d}", .{app.worker_port});
+    }
+    h.f(" \\\n  -e MIXARR_TOKEN={s} \\\n  -e MIXARR_SLOTS=2 \\\n  mixarr worker</pre></section>", .{token});
 }
 
 fn connections(h: *H, app: *App, q: Params, host: []const u8) !void {
@@ -327,8 +330,8 @@ fn connections(h: *H, app: *App, q: Params, host: []const u8) !void {
             h.wrap("<dt>Path mapping</dt><dd><code>", i.remote_prefix, "</code> &rarr; ");
             h.wrap("<code>", i.local_prefix, "</code></dd>");
         }
-        h.raw("<dt>Webhook URL</dt><dd><code class=\"copy\">http://");
-        h.esc(host);
+        h.raw("<dt>Webhook URL</dt><dd><code class=\"copy\">");
+        if (app.webhook_base.len > 0) h.esc(app.webhook_base) else h.wrap("http://", host, "");
         h.f("/hook/{d}?token={s}</code><br><small>In {s}: Settings &rsaquo; Connect &rsaquo; + &rsaquo; Webhook, method POST, triggers <i>On Import</i>, <i>On Upgrade</i>, <i>On Rename</i> and <i>On File Delete</i>.</small></dd>", .{ i.id, key, if (i.isSonarr()) "Sonarr" else "Radarr" });
         if (app.instStatus(i.id)) |s| h.wrap("<dt>Status</dt><dd>", s, "</dd>");
         h.raw("</dl></section>");

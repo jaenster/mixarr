@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .strip = optimize != .debug,
     });
     mod.addCSourceFile(.{
         .file = sqlite.path("sqlite3.c"),
