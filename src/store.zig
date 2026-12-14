@@ -378,7 +378,9 @@ pub const Store = struct {
         try self.setMediaStatus(mid, "needs", "cancelled");
     }
 
-    pub fn counts(self: *Store) !struct { queued: i64, running: i64, needs: i64, errors: i64 } {
+    pub const Counts = struct { queued: i64 = 0, running: i64 = 0, needs: i64 = 0, errors: i64 = 0 };
+
+    pub fn counts(self: *Store) !Counts {
         return .{
             .queued = (try self.db.int("SELECT count(*) FROM jobs WHERE state='queued'", .{})).?,
             .running = (try self.db.int("SELECT count(*) FROM jobs WHERE state='running'", .{})).?,

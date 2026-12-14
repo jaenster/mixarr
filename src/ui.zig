@@ -1,0 +1,423 @@
+//! Server-rendered HTML. Pages render a <main id="main"> that is both served in full page loads
+//! and pushed again over the page's Datastar SSE stream whenever its data changes.
+const std = @import("std");
+const A = std.mem.Allocator;
+const media = @import("media.zig");
+const store_mod = @import("store.zig");
+const sys = @import("sys.zig");
+const App = @import("app.zig").App;
+
+pub const css = @embedFile("web/app.css");
+pub const datastar_js = @embedFile("web/datastar.js");
+/// Content hashes for cache busting: assets are served immutable under a versioned URL.
+pub const css_ver = blk: {
+    @setEvalBranchQuota(10_000_000);
+    break :blk std.hash.Fnv1a_32.hash(css);
+};
+pub const js_ver = blk: {
+    @setEvalBranchQuota(100_000_000);
+    break :blk std.hash.Fnv1a_32.hash(datastar_js);
+};
+
+pub const H = struct {
+    a: A,
+    buf: std.ArrayList(u8) = .empty,
+
+    pub fn raw(h: *H, s: []const u8) void {
+        h.buf.appendSlice(h.a, s) catch @panic("oom");
+    }
+
+    pub fn f(h: *H, comptime fmt: []const u8, args: anytype) void {
+        h.buf.print(h.a, fmt, args) catch @panic("oom");
+    }
+
+    pub fn esc(h: *H, s: []const u8) void {
+        for (s) |c| switch (c) {
+            '<' => h.raw("&lt;"),
+            '>' => h.raw("&gt;"),
+            '&' => h.raw("&amp;"),
+            '"' => h.raw("&quot;"),
+            '\'' => h.raw("&#39;"),
+            else => h.buf.append(h.a, c) catch @panic("oom"),
+        };
+    }
+
+    /// raw + escaped + raw, the common case for attributes and cells.
+    pub fn wrap(h: *H, before: []const u8, s: []const u8, after: []const u8) void {
+        h.raw(before);
+        h.esc(s);
+        h.raw(after);
+    }
+};
+
+pub const Page = enum { library, queue, history, workers, connections, profiles, general };
+
+pub fn pageTitle(p: Page) []const u8 {
+    return switch (p) {
+        .library => "Library",
+        .queue => "Queue",
+        .history => "History",
+        .workers => "Workers",
+        .connections => "Connections",
+        .profiles => "Profiles",
+        .general => "General",
+    };
+}
+
+pub fn pagePath(p: Page) []const u8 {
+    return switch (p) {
+        .library => "/library",
+        .queue => "/activity/queue",
+        .history => "/activity/history",
+        .workers => "/workers",
+        .connections => "/settings/connections",
+        .profiles => "/settings/profiles",
+        .general => "/settings/general",
+    };
+}
+
+/// Full HTML document around a rendered <main>.
+pub fn document(a: A, app: *App, p: Page, query: []const u8, main_html: []const u8) ![]u8 {
+    var h = H{ .a = a };
+    h.raw("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    h.f("<title>{s} - Mixarr</title>", .{pageTitle(p)});
+    h.f("<link rel=\"stylesheet\" href=\"/static/app.css?v={x}\"><script type=\"module\" src=\"/static/datastar.js?v={x}\"></script></head><body>", .{ css_ver, js_ver });
+    h.raw("<header class=\"top\"><a class=\"logo\" href=\"/library\">Mixarr</a><span class=\"tag\">adds the audio tracks your devices can play</span></header>");
+    h.raw("<nav class=\"side\">");
+    const c = app.store.counts() catch store_mod.Store.Counts{};
+    navItem(&h, p, .library, "Library", c.needs);
+    h.raw("<div class=\"navgroup\">Activity</div>");
+    navItem(&h, p, .queue, "Queue", c.queued + c.running);
+    navItem(&h, p, .history, "History", 0);
+    navItem(&h, p, .workers, "Workers", 0);
+    h.raw("<div class=\"navgroup\">Settings</div>");
+    navItem(&h, p, .connections, "Connections", 0);
+    navItem(&h, p, .profiles, "Profiles", 0);
+    navItem(&h, p, .general, "General", 0);
+    h.raw("</nav>");
+    // The live stream: re-renders #main on server-side changes. Closed by Datastar while the tab is hidden.
+    h.f("<div id=\"live\" data-init=\"@get('/stream{s}?{s}')\"></div>", .{ pagePath(p), query });
+    h.raw(main_html);
+    h.raw("</body></html>");
+    return h.buf.items;
+}
+
+fn navItem(h: *H, cur: Page, p: Page, label: []const u8, badge: i64) void {
+    h.f("<a href=\"{s}\" class=\"{s}\">{s}", .{ pagePath(p), if (cur == p) "active" else "", label });
+    if (badge > 0) h.f("<span class=\"badge\">{d}</span>", .{badge});
+    h.raw("</a>");
+}
+
+fn ago(h: *H, t: i64) void {
+    if (t == 0) return h.raw("-");
+    const d = sys.nowSec() - t;
+    if (d < 60) return h.f("{d}s ago", .{d});
+    if (d < 3600) return h.f("{d}m ago", .{@divTrunc(d, 60)});
+    if (d < 86400) return h.f("{d}h ago", .{@divTrunc(d, 3600)});
+    h.f("{d}d ago", .{@divTrunc(d, 86400)});
+}
+
+fn statusPill(h: *H, s: []const u8) void {
+    const label = if (std.mem.eql(u8, s, "ok"))
+        "OK"
+    else if (std.mem.eql(u8, s, "needs"))
+        "Needs tracks"
+    else if (std.mem.eql(u8, s, "probe") or std.mem.eql(u8, s, "probing"))
+        "Scanning"
+    else if (std.mem.eql(u8, s, "queued"))
+        "Queued"
+    else if (std.mem.eql(u8, s, "processing"))
+        "Processing"
+    else if (std.mem.eql(u8, s, "skipped"))
+        "Skipped"
+    else if (std.mem.eql(u8, s, "error"))
+        "Error"
+    else
+        s;
+    h.f("<span class=\"pill {s}\">{s}</span>", .{ s, label });
+}
+
+fn post(h: *H, url: []const u8, label: []const u8, class: []const u8, confirm: ?[]const u8) void {
+    h.f("<button class=\"{s}\" data-on:click=\"", .{class});
+    if (confirm) |c| {
+        h.raw("confirm('");
+        h.esc(c);
+        h.raw("') &amp;&amp; ");
+    }
+    h.f("@post('{s}')\">{s}</button>", .{ url, label });
+}
+
+// ------------------------------------------------------------------ pages
+
+pub const Params = struct {
+    filter: store_mod.Store.MediaFilter = .all,
+    search: []const u8 = "",
+    page: i64 = 0,
+    edit: i64 = -1,
+};
+
+pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
+    var h = H{ .a = a };
+    h.f("<main id=\"main\" class=\"page-{s}\">", .{@tagName(p)});
+    switch (p) {
+        .library => try library(&h, app, q),
+        .queue => try queue(&h, app),
+        .history => try historyPage(&h, app),
+        .workers => try workers(&h, app, host),
+        .connections => try connections(&h, app, q, host),
+        .profiles => try profiles(&h, app, q),
+        .general => try general(&h, app),
+    }
+    h.raw("</main>");
+    return h.buf.items;
+}
+
+const page_size = 100;
+
+fn library(h: *H, app: *App, q: Params) !void {
+    const a = h.a;
+    h.raw("<div class=\"toolbar\"><h1>Library</h1><div class=\"filters\">");
+    const filters = [_]struct { f: store_mod.Store.MediaFilter, l: []const u8 }{
+        .{ .f = .all, .l = "All" }, .{ .f = .needs, .l = "Needs tracks" }, .{ .f = .queued, .l = "In progress" },
+        .{ .f = .ok, .l = "OK" },   .{ .f = .@"error", .l = "Errors" },
+    };
+    for (filters) |x| {
+        const n = try app.store.mediaCount(a, x.f, q.search);
+        h.f("<a class=\"{s}\" href=\"/library?f={s}&amp;q=", .{ if (x.f == q.filter) "on" else "", @tagName(x.f) });
+        h.esc(q.search);
+        h.f("\">{s} <b>{d}</b></a>", .{ x.l, n });
+    }
+    h.raw("</div><form class=\"search\" method=\"get\" action=\"/library\">");
+    h.f("<input type=\"hidden\" name=\"f\" value=\"{s}\">", .{@tagName(q.filter)});
+    h.wrap("<input type=\"search\" name=\"q\" placeholder=\"Search titles\" value=\"", q.search, "\"></form>");
+    if (q.filter == .needs) post(h, "/act/library/process-all", "Process all", "primary", null);
+    h.raw("</div>");
+
+    const total = try app.store.mediaCount(a, q.filter, q.search);
+    const rows = try app.store.mediaPage(a, q.filter, q.search, q.page * page_size, page_size);
+    if (total == 0) {
+        h.raw("<div class=\"empty\">Nothing here yet. Add Sonarr/Radarr under <a href=\"/settings/connections\">Settings &rsaquo; Connections</a>, then run a backfill or wait for the next import.</div>");
+        return;
+    }
+    const insts = try app.store.instances(a);
+    h.raw("<table class=\"grid\"><thead><tr><th>Title</th><th>Source</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
+    for (rows) |m| {
+        h.wrap("<tr><td class=\"title\" title=\"", m.path, "\">");
+        h.esc(m.title);
+        h.raw("</td><td>");
+        for (insts) |i| if (i.id == m.instance_id) h.esc(i.name);
+        h.wrap("</td><td class=\"audio\">", m.audio, "</td><td>");
+        statusPill(h, m.status);
+        h.raw("</td><td class=\"note\">");
+        if (m.plan.len > 0) h.wrap("<div class=\"plan\">", m.plan, "</div>");
+        if (m.note.len > 0) h.wrap("<div>", m.note, "</div>");
+        h.raw("</td><td class=\"actions\">");
+        var buf: [64]u8 = undefined;
+        if (std.mem.eql(u8, m.status, "needs") or std.mem.eql(u8, m.status, "error")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/process", .{m.id}), "Process", "", null);
+        if (!std.mem.eql(u8, m.status, "processing") and !std.mem.eql(u8, m.status, "queued")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/rescan", .{m.id}), "Rescan", "ghost", null);
+        h.raw("</td></tr>");
+    }
+    h.raw("</tbody></table>");
+    if (total > page_size) {
+        h.raw("<div class=\"pager\">");
+        const pages = @divTrunc(total + page_size - 1, page_size);
+        var i: i64 = 0;
+        while (i < pages) : (i += 1) {
+            h.f("<a class=\"{s}\" href=\"/library?f={s}&amp;p={d}&amp;q=", .{ if (i == q.page) "on" else "", @tagName(q.filter), i });
+            h.esc(q.search);
+            h.f("\">{d}</a>", .{i + 1});
+        }
+        h.raw("</div>");
+    }
+}
+
+fn queue(h: *H, app: *App) !void {
+    const a = h.a;
+    const jobs = try app.store.activeJobs(a);
+    h.raw("<div class=\"toolbar\"><h1>Queue</h1></div>");
+    if (jobs.len == 0) {
+        h.raw("<div class=\"empty\">Queue is empty. Nothing to do, nothing running: Mixarr is idle and uses no CPU.</div>");
+        return;
+    }
+    h.raw("<table class=\"grid\"><thead><tr><th>Title</th><th>State</th><th>Worker</th><th class=\"w30\">Progress</th><th></th></tr></thead><tbody>");
+    for (jobs) |j| {
+        h.wrap("<tr><td class=\"title\">", j.title, "</td><td>");
+        if (app.runner.progressOf(j.id)) |run| {
+            h.f("<span class=\"pill processing\">{s}</span>", .{@tagName(run.phase)});
+        } else statusPill(h, j.state);
+        h.wrap("</td><td>", j.worker, "</td><td>");
+        const pct = @as(f64, @floatFromInt(j.progress)) / 10.0;
+        h.f("<div class=\"bar\"><span style=\"width:{d:.1}%\"></span></div><small>{d:.1}%</small>", .{ pct, pct });
+        h.raw("</td><td class=\"actions\">");
+        var buf: [64]u8 = undefined;
+        post(h, try std.fmt.bufPrint(&buf, "/act/job/{d}/cancel", .{j.id}), "Cancel", "ghost", null);
+        h.raw("</td></tr>");
+    }
+    h.raw("</tbody></table>");
+}
+
+fn historyPage(h: *H, app: *App) !void {
+    const jobs = try app.store.history(h.a, 200);
+    h.raw("<div class=\"toolbar\"><h1>History</h1></div>");
+    if (jobs.len == 0) return h.raw("<div class=\"empty\">No finished jobs yet.</div>");
+    h.raw("<table class=\"grid\"><thead><tr><th>Title</th><th>Result</th><th>Worker</th><th>Finished</th><th>Details</th><th></th></tr></thead><tbody>");
+    for (jobs) |j| {
+        h.wrap("<tr><td class=\"title\">", j.title, "</td><td>");
+        h.f("<span class=\"pill {s}\">{s}</span>", .{ j.state, j.state });
+        h.wrap("</td><td>", j.worker, "</td><td>");
+        ago(h, j.finished);
+        h.wrap("</td><td class=\"note\">", j.err, "</td><td class=\"actions\">");
+        var buf: [64]u8 = undefined;
+        if (!std.mem.eql(u8, j.state, "done")) post(h, try std.fmt.bufPrint(&buf, "/act/job/{d}/retry", .{j.id}), "Retry", "ghost", null);
+        h.raw("</td></tr>");
+    }
+    h.raw("</tbody></table>");
+}
+
+fn hostOnly(host: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, host, ':')) |i| host[0..i] else host;
+}
+
+fn workers(h: *H, app: *App, host: []const u8) !void {
+    const a = h.a;
+    h.raw("<div class=\"toolbar\"><h1>Workers</h1></div><table class=\"grid\"><thead><tr><th>Name</th><th>Connected</th><th>Status</th><th>Jobs done</th></tr></thead><tbody>");
+    const slots = try app.store.settingInt(a, "local_slots", 1);
+    h.f("<tr><td class=\"title\">local (this server)</td><td>-</td><td>{d} of {d} slot(s) busy</td><td>-</td></tr>", .{ app.runner.local_running, slots });
+    for (app.runner.remotes.items) |r| {
+        if (!r.ready) continue;
+        h.wrap("<tr><td class=\"title\">", r.name, "</td><td>");
+        ago(h, r.connected_at);
+        h.raw("</td><td>");
+        if (r.run) |run| h.wrap("<span class=\"pill processing\">busy</span> ", run.media.title, "") else if (r.draining) h.raw("<span class=\"pill queued\">stopping</span>") else h.raw("<span class=\"pill ok\">idle</span>");
+        h.f("</td><td>{d}</td></tr>", .{r.done_jobs});
+    }
+    h.raw("</tbody></table>");
+    const token = try app.store.secret(a, "worker_token");
+    h.raw("<section class=\"card\"><h2>Add a remote worker</h2><p>Workers dial in to this server and only ever receive the audio track to encode, so they need no access to your media share. Each slot is one parallel job.</p><pre>docker run -d --name mixarr-worker --restart unless-stopped \\\n  -e MIXARR_CONTROLLER=");
+    h.esc(hostOnly(host));
+    h.f(":{d} \\\n  -e MIXARR_TOKEN={s} \\\n  -e MIXARR_SLOTS=2 \\\n  mixarr worker</pre></section>", .{ app.worker_port, token });
+}
+
+fn connections(h: *H, app: *App, q: Params, host: []const u8) !void {
+    const a = h.a;
+    const insts = try app.store.instances(a);
+    const profs = try app.store.profiles(a);
+    const key = try app.store.secret(a, "api_key");
+    h.raw("<div class=\"toolbar\"><h1>Connections</h1>");
+    if (q.edit < 0) h.raw("<a class=\"btn primary\" href=\"/settings/connections?edit=0\">Add Sonarr / Radarr</a>");
+    h.raw("</div>");
+    if (profs.len == 0) h.raw("<div class=\"warn\">Create a <a href=\"/settings/profiles\">profile</a> first: it tells Mixarr what your devices can play.</div>");
+    if (q.edit >= 0) try connectionForm(h, app, q.edit, profs);
+    if (insts.len == 0 and q.edit < 0) h.raw("<div class=\"empty\">No Sonarr or Radarr connected yet.</div>");
+    for (insts) |i| {
+        h.raw("<section class=\"card\"><div class=\"cardhead\"><h2>");
+        h.esc(i.name);
+        h.wrap("</h2><span class=\"pill\">", i.kind, "</span>");
+        if (!i.auto) h.raw("<span class=\"pill skipped\">manual</span>");
+        h.raw("<div class=\"spacer\"></div>");
+        var buf: [96]u8 = undefined;
+        post(h, try std.fmt.bufPrint(&buf, "/act/instance/{d}/test", .{i.id}), "Test", "ghost", null);
+        post(h, try std.fmt.bufPrint(&buf, "/act/instance/{d}/backfill", .{i.id}), "Backfill library", "", null);
+        h.f("<a class=\"btn ghost\" href=\"/settings/connections?edit={d}\">Edit</a>", .{i.id});
+        post(h, try std.fmt.bufPrint(&buf, "/act/instance/{d}/delete", .{i.id}), "Delete", "danger", "Remove this connection and forget its files?");
+        h.raw("</div><dl>");
+        h.wrap("<dt>URL</dt><dd>", i.url, "</dd>");
+        for (profs) |p| if (p.id == i.profile_id) h.wrap("<dt>Profile</dt><dd>", p.name, "</dd>");
+        if (i.remote_prefix.len > 0) {
+            h.wrap("<dt>Path mapping</dt><dd><code>", i.remote_prefix, "</code> &rarr; ");
+            h.wrap("<code>", i.local_prefix, "</code></dd>");
+        }
+        h.raw("<dt>Webhook URL</dt><dd><code class=\"copy\">http://");
+        h.esc(host);
+        h.f("/hook/{d}?token={s}</code><br><small>In {s}: Settings &rsaquo; Connect &rsaquo; + &rsaquo; Webhook, method POST, triggers <i>On Import</i>, <i>On Upgrade</i>, <i>On Rename</i> and <i>On File Delete</i>.</small></dd>", .{ i.id, key, if (i.isSonarr()) "Sonarr" else "Radarr" });
+        if (app.instStatus(i.id)) |s| h.wrap("<dt>Status</dt><dd>", s, "</dd>");
+        h.raw("</dl></section>");
+    }
+}
+
+fn connectionForm(h: *H, app: *App, id: i64, profs: []const media.Profile) !void {
+    const a = h.a;
+    const i: store_mod.Instance = if (id > 0) (try app.store.instance(a, id)) orelse return else .{
+        .id = 0, .kind = "radarr", .name = "", .url = "http://", .api_key = "", .remote_prefix = "", .local_prefix = "", .profile_id = 0, .auto = true,
+    };
+    h.f("<section class=\"card\"><h2>{s}</h2><form method=\"post\" action=\"/settings/connections/save\" class=\"form\">", .{if (id > 0) "Edit connection" else "Add connection"});
+    h.f("<input type=\"hidden\" name=\"id\" value=\"{d}\">", .{i.id});
+    h.raw("<label>Type<select name=\"kind\">");
+    for ([_][]const u8{ "radarr", "sonarr" }) |k| h.f("<option value=\"{s}\"{s}>{s}</option>", .{ k, if (std.mem.eql(u8, k, i.kind)) " selected" else "", k });
+    h.raw("</select></label>");
+    h.wrap("<label>Name<input name=\"name\" required value=\"", i.name, "\" placeholder=\"Radarr\"></label>");
+    h.wrap("<label>URL<input name=\"url\" required value=\"", i.url, "\" placeholder=\"http://radarr:7878\"></label>");
+    h.wrap("<label>API key<input name=\"api_key\" required value=\"", i.api_key, "\"><small>Settings &rsaquo; General in Sonarr/Radarr</small></label>");
+    h.wrap("<label>Path as Sonarr/Radarr sees it<input name=\"remote_prefix\" value=\"", i.remote_prefix, "\" placeholder=\"/movies\"></label>");
+    h.wrap("<label>Same path inside Mixarr<input name=\"local_prefix\" value=\"", i.local_prefix, "\" placeholder=\"/media/lib/movies\"></label>");
+    h.raw("<label>Profile<select name=\"profile_id\">");
+    for (profs) |p| {
+        h.f("<option value=\"{d}\"{s}>", .{ p.id, if (p.id == i.profile_id) " selected" else "" });
+        h.esc(p.name);
+        h.raw("</option>");
+    }
+    h.f("</select></label><label class=\"check\"><input type=\"checkbox\" name=\"auto\"{s}> Process automatically</label>", .{if (i.auto) " checked" else ""});
+    h.raw("<div class=\"formactions\"><button class=\"primary\" type=\"submit\">Save</button><a class=\"btn ghost\" href=\"/settings/connections\">Cancel</a></div></form></section>");
+}
+
+fn profiles(h: *H, app: *App, q: Params) !void {
+    const a = h.a;
+    const profs = try app.store.profiles(a);
+    h.raw("<div class=\"toolbar\"><h1>Profiles</h1><form method=\"post\" action=\"/settings/profiles/preset\" class=\"inline\"><select name=\"preset\">");
+    for (media.presets) |p| {
+        h.f("<option value=\"{s}\">", .{p.key});
+        h.esc(p.profile.name);
+        h.raw("</option>");
+    }
+    h.raw("</select><button class=\"primary\" type=\"submit\">Add from preset</button></form></div>");
+    h.raw("<p class=\"hint\">A profile describes what the player can decode natively. Mixarr makes sure every language in a file has at least one track the profile plays; if not, it adds one encoded from the best source track. Commentary tracks are ignored. Presets are approximations of the TVs' built-in players: adjust to what your device actually does.</p>");
+    if (profs.len == 0) h.raw("<div class=\"empty\">No profiles yet. Pick your TV above.</div>");
+    for (profs) |p| {
+        if (q.edit == p.id) {
+            try profileForm(h, p);
+            continue;
+        }
+        h.raw("<section class=\"card\"><div class=\"cardhead\"><h2>");
+        h.esc(p.name);
+        h.raw("</h2><div class=\"spacer\"></div>");
+        h.f("<a class=\"btn ghost\" href=\"/settings/profiles?edit={d}\">Edit</a>", .{p.id});
+        var buf: [64]u8 = undefined;
+        post(h, try std.fmt.bufPrint(&buf, "/act/profile/{d}/delete", .{p.id}), "Delete", "danger", "Delete this profile?");
+        h.raw("</div><dl>");
+        h.wrap("<dt>Plays</dt><dd>", p.playable, "");
+        h.f(" up to {d} channels</dd>", .{p.max_channels});
+        var lb: [16]u8 = undefined;
+        h.f("<dt>Adds</dt><dd>{s} {s} at {d} kbps", .{ media.codecLabel(p.target_codec, ""), media.layoutLabel(&lb, @min(p.max_channels, @as(u32, if (std.mem.eql(u8, p.target_codec, "ac3")) 6 else 8))), p.target_bitrate });
+        if (p.ensure_stereo) h.f(", plus AAC stereo at {d} kbps", .{p.stereo_bitrate});
+        h.f("</dd><dt>Placement</dt><dd>{s}{s}</dd></dl></section>", .{ if (p.place_first) "first" else "after the existing tracks", if (p.make_default) ", marked default" else "" });
+    }
+}
+
+fn profileForm(h: *H, p: media.Profile) !void {
+    h.raw("<section class=\"card\"><h2>Edit profile</h2><form method=\"post\" action=\"/settings/profiles/save\" class=\"form\">");
+    h.f("<input type=\"hidden\" name=\"id\" value=\"{d}\">", .{p.id});
+    h.wrap("<label>Name<input name=\"name\" required value=\"", p.name, "\"></label>");
+    h.wrap("<label>Codecs the device plays<input name=\"playable\" value=\"", p.playable, "\"><small>ffprobe names: aac, ac3, eac3, dts, truehd, flac, opus, mp3, pcm, alac, vorbis</small></label>");
+    h.f("<label>Max channels<input type=\"number\" name=\"max_channels\" min=\"1\" max=\"8\" value=\"{d}\"><small>6 = 5.1, 8 = 7.1</small></label>", .{p.max_channels});
+    h.raw("<label>Add tracks as<select name=\"target_codec\">");
+    for ([_][2][]const u8{ .{ "ac3", "AC3 (Dolby Digital), max 5.1" }, .{ "eac3", "E-AC3 (Dolby Digital Plus)" }, .{ "aac", "AAC" } }) |c| h.f("<option value=\"{s}\"{s}>{s}</option>", .{ c[0], if (std.mem.eql(u8, c[0], p.target_codec)) " selected" else "", c[1] });
+    h.raw("</select></label>");
+    h.f("<label>Bitrate (kbps, multichannel)<input type=\"number\" name=\"target_bitrate\" min=\"64\" max=\"1536\" value=\"{d}\"></label>", .{p.target_bitrate});
+    h.f("<label class=\"check\"><input type=\"checkbox\" name=\"ensure_stereo\"{s}> Also ensure an AAC stereo track</label>", .{if (p.ensure_stereo) " checked" else ""});
+    h.f("<label>Stereo bitrate (kbps)<input type=\"number\" name=\"stereo_bitrate\" min=\"64\" max=\"512\" value=\"{d}\"></label>", .{p.stereo_bitrate});
+    h.f("<label class=\"check\"><input type=\"checkbox\" name=\"place_first\"{s}> Put added tracks first (for players that ignore the default flag)</label>", .{if (p.place_first) " checked" else ""});
+    h.f("<label class=\"check\"><input type=\"checkbox\" name=\"make_default\"{s}> Mark the added track as default</label>", .{if (p.make_default) " checked" else ""});
+    h.raw("<div class=\"formactions\"><button class=\"primary\" type=\"submit\">Save</button><a class=\"btn ghost\" href=\"/settings/profiles\">Cancel</a></div></form></section>");
+}
+
+fn general(h: *H, app: *App) !void {
+    const a = h.a;
+    const slots = try app.store.settingInt(a, "local_slots", 1);
+    h.raw("<div class=\"toolbar\"><h1>General</h1></div><section class=\"card\"><form method=\"post\" action=\"/settings/general/save\" class=\"form\">");
+    h.f("<label>Local job slots<input type=\"number\" name=\"local_slots\" min=\"0\" max=\"16\" value=\"{d}\"><small>Parallel jobs on this server. 0 = only remote workers. Remote workers are always preferred when idle.</small></label>", .{slots});
+    h.raw("<div class=\"formactions\"><button class=\"primary\" type=\"submit\">Save</button></div></form></section>");
+    h.raw("<section class=\"card\"><h2>Secrets</h2><dl>");
+    h.wrap("<dt>Webhook token</dt><dd><code>", try app.store.secret(a, "api_key"), "</code></dd>");
+    h.wrap("<dt>Worker token</dt><dd><code>", try app.store.secret(a, "worker_token"), "</code></dd>");
+    h.raw("</dl></section>");
+}

@@ -32,6 +32,7 @@ pub const Loop = struct {
     }
 
     pub fn add(self: *Loop, w: *Watch, events: u32) !void {
+        w.dead = false;
         var ev = linux.epoll_event{ .events = events, .data = .{ .ptr = @intFromPtr(w) } };
         _ = try sys.check(linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_ADD, w.fd, &ev));
     }
@@ -39,6 +40,12 @@ pub const Loop = struct {
     pub fn mod(self: *Loop, w: *Watch, events: u32) void {
         var ev = linux.epoll_event{ .events = events, .data = .{ .ptr = @intFromPtr(w) } };
         _ = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, w.fd, &ev);
+    }
+
+    /// Unregister without closing (the fd changes owner).
+    pub fn forget(self: *Loop, w: *Watch) void {
+        _ = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, w.fd, null);
+        w.dead = true;
     }
 
     /// Unregister and close the fd, and mark the watch dead for the rest of this batch.
