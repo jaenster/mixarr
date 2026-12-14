@@ -70,3 +70,16 @@ form.inline { display: flex; gap: 6px; align-items: center; }
 .warn { padding: 10px 14px; background: rgba(217,161,59,.12); border: 1px solid rgba(217,161,59,.4); border-radius: 6px; margin-bottom: 14px; }
 .hint { color: var(--muted); max-width: 900px; }
 @media (max-width: 760px) { body { grid-template-columns: 1fr; } nav.side { display: flex; overflow-x: auto; padding: 0; } .navgroup { display: none; } nav.side a { border-left: 0; } }
+
+/* series detail: seasons */
+details.season { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; margin: 0 0 12px; }
+details.season > summary { display: flex; align-items: center; gap: 10px; padding: 12px 16px; cursor: pointer; list-style: none; user-select: none; }
+details.season > summary::-webkit-details-marker { display: none; }
+details.season > summary h2 { margin: 0; font-size: 18px; font-weight: 400; }
+details.season > summary .count { color: var(--muted); font-size: 13px; }
+details.season > summary .grow { flex: 1; }
+details.season > summary form { margin: 0; }
+details.season .chev { width: 0; height: 0; border-left: 6px solid var(--muted); border-top: 5px solid transparent; border-bottom: 5px solid transparent; transition: transform .15s; }
+details.season[open] .chev { transform: rotate(90deg); }
+details.season > table.grid { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+table.episodes td.num, table.episodes th.num { width: 48px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }

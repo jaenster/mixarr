@@ -244,16 +244,20 @@ pub const App = struct {
         const obj = it.next() orelse return;
         const second = it.next() orelse return;
         if (std.mem.eql(u8, obj, "library") and std.mem.eql(u8, second, "process-all")) {
-            try self.store.enqueueNeeds(null, null);
+            try self.store.enqueueNeeds(null, null, null);
             self.notify(.library);
             self.notify(.queue);
             return self.runner.kick();
         }
-        // group/<instance>/<item>/process
+        // group/<instance>/<item>/process  or  group/<instance>/<item>/season/<n>/process
         if (std.mem.eql(u8, obj, "group")) {
             const iid = std.fmt.parseInt(i64, second, 10) catch return;
             const item = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
-            try self.store.enqueueNeeds(iid, item);
+            var season: ?i64 = null;
+            if (it.next()) |w| if (std.mem.eql(u8, w, "season")) {
+                season = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
+            };
+            try self.store.enqueueNeeds(iid, item, season);
             self.notify(.library);
             self.notify(.queue);
             return self.runner.kick();
@@ -329,10 +333,12 @@ pub const App = struct {
         if (!force) {
             if (try self.store.mediaByPath(a, path)) |m| {
                 if (!std.mem.eql(u8, m.status, "error") and !std.mem.eql(u8, m.status, "skipped")) {
-                    return self.store.setMediaItem(path, f.item_id, item_title);
+                    try self.store.setMediaItem(path, f.item_id, item_title);
+                    return self.store.setMediaEpisode(path, f.season, f.episode, f.ep_label, f.ep_title);
                 }
             }
         }
+        defer self.store.setMediaEpisode(path, f.season, f.episode, f.ep_label, f.ep_title) catch {};
         const prof = (try self.store.profile(a, inst.profile_id)) orelse return error.NoProfile;
         // Compatible files are fine in any container; only files needing work must be MKV.
         if (media.hintPlayable(prof, f.codec_hint, f.channels_hint) orelse false) {
@@ -433,6 +439,7 @@ pub const App = struct {
         series: []arr.Series = &.{},
         next: usize = 0,
         files: usize = 0,
+        pending_files: []u8 = "",
 
         fn create(app: *App, id: i64) ?*InstCtx {
             const c = app.gpa.create(InstCtx) catch return null;
@@ -512,11 +519,35 @@ pub const App = struct {
     fn onEpisodeFiles(ctx: *anyopaque, status: u16, body: []const u8) void {
         const c: *InstCtx = @ptrCast(@alignCast(ctx));
         const self = c.app;
-        if (status == 200) {
-            var tmp = std.heap.ArenaAllocator.init(self.gpa);
-            defer tmp.deinit();
-            if (arr.parseEpisodeFiles(tmp.allocator(), body, c.series[c.next])) |files| self.ingestAll(c, files) else |_| {}
+        if (status != 200 or body.len < 3) {
+            c.next += 1;
+            return self.nextSeries(c);
         }
+        // Keep the file list until the episode list (numbers and titles) arrives.
+        c.pending_files = self.gpa.dupe(u8, body) catch {
+            c.next += 1;
+            return self.nextSeries(c);
+        };
+        var buf: [96]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "/api/v3/episode?seriesId={d}", .{c.series[c.next].id}) catch return;
+        hclient.request(&self.loop, self.gpa, "GET", c.inst.url, path, c.inst.api_key, null, 60, c, onEpisodes);
+    }
+
+    fn onEpisodes(ctx: *anyopaque, status: u16, body: []const u8) void {
+        const c: *InstCtx = @ptrCast(@alignCast(ctx));
+        const self = c.app;
+        const files_body = c.pending_files;
+        c.pending_files = "";
+        defer self.gpa.free(files_body);
+        var tmp = std.heap.ArenaAllocator.init(self.gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        if (arr.parseEpisodeFiles(a, files_body, c.series[c.next])) |files| {
+            if (status == 200) {
+                if (arr.parseEpisodes(a, body)) |eps| arr.attachEpisodes(a, files, eps) catch {} else |_| {}
+            }
+            self.ingestAll(c, files);
+        } else |_| {}
         c.next += 1;
         self.nextSeries(c);
     }

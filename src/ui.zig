@@ -294,22 +294,64 @@ fn itemPage(h: *H, app: *App, q: Params) !void {
     }
     h.raw("</div>");
     if (files.len == 0) return h.raw("<div class=\"empty\">No files known for this item.</div>");
-    h.raw("<table class=\"grid\"><thead><tr><th>File</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
-    for (files) |m| {
-        h.wrap("<tr><td class=\"title\" title=\"", m.path, "\">");
-        h.esc(shortTitle(m.title, title));
-        h.wrap("</td><td class=\"audio\">", m.audio, "</td><td>");
-        statusPill(h, m.status);
-        h.raw("</td><td class=\"note\">");
-        if (m.plan.len > 0) h.wrap("<div class=\"plan\">", m.plan, "</div>");
-        if (m.note.len > 0) h.wrap("<div>", m.note, "</div>");
-        h.raw("</td><td class=\"actions\">");
-        var buf: [64]u8 = undefined;
-        if (std.mem.eql(u8, m.status, "needs") or std.mem.eql(u8, m.status, "error")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/process", .{m.id}), "Process", "", null);
-        if (!std.mem.eql(u8, m.status, "processing") and !std.mem.eql(u8, m.status, "queued")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/rescan", .{m.id}), "Rescan", "ghost", null);
-        h.raw("</td></tr>");
+    if (!inst.isSonarr()) {
+        h.raw("<table class=\"grid\"><thead><tr><th>File</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
+        for (files) |m| try fileRow(h, m, shortTitle(m.title, title), false);
+        h.raw("</tbody></table>");
+        return;
     }
-    h.raw("</tbody></table>");
+    // Seasons, newest first (files are sorted season DESC, episode ASC). Specials (season 0) last.
+    var i: usize = 0;
+    var first = true;
+    while (i < files.len) {
+        const season = files[i].season;
+        var j = i;
+        var n_needs: usize = 0;
+        var n_busy: usize = 0;
+        var n_ok: usize = 0;
+        while (j < files.len and files[j].season == season) : (j += 1) {
+            const st = files[j].status;
+            if (std.mem.eql(u8, st, "needs")) n_needs += 1;
+            if (std.mem.eql(u8, st, "queued") or std.mem.eql(u8, st, "processing") or std.mem.eql(u8, st, "probe") or std.mem.eql(u8, st, "probing")) n_busy += 1;
+            if (std.mem.eql(u8, st, "ok") or std.mem.eql(u8, st, "done")) n_ok += 1;
+        }
+        const eps = files[i..j];
+        // Open seasons that need attention; otherwise only the newest.
+        const open = n_needs > 0 or n_busy > 0 or first;
+        first = false;
+        h.f("<details class=\"season\"{s}><summary><span class=\"chev\"></span><h2>", .{if (open) " open" else ""});
+        if (season < 0) h.raw("Other files") else if (season == 0) h.raw("Specials") else h.f("Season {d}", .{season});
+        h.f("</h2><span class=\"count\">{d} episode{s}</span>", .{ eps.len, if (eps.len == 1) "" else "s" });
+        if (n_busy > 0) h.f("<span class=\"pill processing\">{d} in progress</span>", .{n_busy});
+        if (n_needs > 0) h.f("<span class=\"pill needs\">{d} need{s} tracks</span>", .{ n_needs, if (n_needs == 1) "s" else "" });
+        if (n_ok == eps.len) h.raw("<span class=\"pill ok\">OK</span>");
+        if (n_needs > 0 and season >= 0) {
+            var buf: [112]u8 = undefined;
+            h.raw("<span class=\"grow\"></span>");
+            post(h, try std.fmt.bufPrint(&buf, "/act/group/{d}/{d}/season/{d}/process", .{ q.inst, q.item, season }), "Process season", "", null);
+        }
+        h.raw("</summary><table class=\"grid episodes\"><thead><tr><th class=\"num\">#</th><th>Title</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
+        for (eps) |m| try fileRow(h, m, if (m.ep_title.len > 0) m.ep_title else shortTitle(m.title, title), true);
+        h.raw("</tbody></table></details>");
+        i = j;
+    }
+}
+
+fn fileRow(h: *H, m: store_mod.Media, label: []const u8, episode: bool) !void {
+    h.raw("<tr>");
+    if (episode) h.wrap("<td class=\"num\">", m.ep_label, "</td>");
+    h.wrap("<td class=\"title\" title=\"", m.path, "\">");
+    h.esc(label);
+    h.wrap("</td><td class=\"audio\">", m.audio, "</td><td>");
+    statusPill(h, m.status);
+    h.raw("</td><td class=\"note\">");
+    if (m.plan.len > 0) h.wrap("<div class=\"plan\">", m.plan, "</div>");
+    if (m.note.len > 0) h.wrap("<div>", m.note, "</div>");
+    h.raw("</td><td class=\"actions\">");
+    var buf: [64]u8 = undefined;
+    if (std.mem.eql(u8, m.status, "needs") or std.mem.eql(u8, m.status, "error")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/process", .{m.id}), "Process", "", null);
+    if (!std.mem.eql(u8, m.status, "processing") and !std.mem.eql(u8, m.status, "queued")) post(h, try std.fmt.bufPrint(&buf, "/act/media/{d}/rescan", .{m.id}), "Rescan", "ghost", null);
+    h.raw("</td></tr>");
 }
 
 fn queue(h: *H, app: *App) !void {

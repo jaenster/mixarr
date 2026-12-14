@@ -10,6 +10,14 @@ pub const File = struct {
     /// Movie "Title (Year)" or series title: what the file is grouped under.
     item_title: []const u8 = "",
     item_id: i64,
+    /// *arr file id (Sonarr episodeFile id), used to match episodes during backfill.
+    file_id: i64 = 0,
+    /// Episode info; season -1 for movies or unknown.
+    season: i64 = -1,
+    episode: i64 = 0,
+    /// "4" or "4-5" for multi-episode files.
+    ep_label: []const u8 = "",
+    ep_title: []const u8 = "",
     codec_hint: []const u8 = "",
     channels_hint: f64 = 0,
 };
@@ -81,6 +89,8 @@ fn fileFrom(f: Value, title: []const u8, item_title: []const u8, item_id: i64) F
         .prev_path = str(f, "previousPath"),
         .title = title,
         .item_title = item_title,
+        .file_id = int(f, "id"),
+        .season = if (get(f, "seasonNumber") == .integer) int(f, "seasonNumber") else -1,
         .item_id = item_id,
         .codec_hint = str(mi, "audioCodec"),
         .channels_hint = float(mi, "audioChannels"),
@@ -113,7 +123,16 @@ pub fn parseWebhook(a: A, body: []const u8) !Event {
         .import, .delete => {
             const title = if (is_movie) try movieTitle(a, movie) else try episodeTitle(a, series, get(root, "episodes"), get(root, "episodeFile"));
             const single = get(root, if (is_movie) "movieFile" else "episodeFile");
-            if (single == .object) try files.append(a, fileFrom(single, title, item_title, item_id));
+            if (single == .object) {
+                var file = fileFrom(single, title, item_title, item_id);
+                const eps = get(root, "episodes");
+                if (eps == .array) {
+                    var list: std.ArrayList(Episode) = .empty;
+                    for (eps.array.items) |e| try list.append(a, .{ .file_id = file.file_id, .season = int(e, "seasonNumber"), .episode = int(e, "episodeNumber"), .title = str(e, "title") });
+                    try attachEpisodes(a, (&file)[0..1], list.items);
+                }
+                try files.append(a, file);
+            }
             const multi = get(root, "episodeFiles");
             if (multi == .array) for (multi.array.items) |f| {
                 if (single == .object and std.mem.eql(u8, str(f, "path"), str(single, "path"))) continue;
@@ -175,6 +194,48 @@ pub fn parseEpisodeFiles(a: A, body: []const u8, series: Series) ![]File {
     return out.items;
 }
 
+pub const Episode = struct { file_id: i64, season: i64, episode: i64, title: []const u8 };
+
+/// Sonarr `GET /api/v3/episode?seriesId=N`: episodes that have a file.
+pub fn parseEpisodes(a: A, body: []const u8) ![]Episode {
+    const root = try std.json.parseFromSliceLeaky(Value, a, body, .{});
+    var out: std.ArrayList(Episode) = .empty;
+    if (root != .array) return error.UnexpectedResponse;
+    for (root.array.items) |e| {
+        const fid = int(e, "episodeFileId");
+        if (fid == 0) continue;
+        try out.append(a, .{ .file_id = fid, .season = int(e, "seasonNumber"), .episode = int(e, "episodeNumber"), .title = str(e, "title") });
+    }
+    return out.items;
+}
+
+/// Fill season/episode/label/title of each file from the episodes that point at it.
+pub fn attachEpisodes(a: A, files: []File, eps: []const Episode) !void {
+    for (files) |*f| {
+        var mine: std.ArrayList(Episode) = .empty;
+        for (eps) |e| {
+            if (e.file_id == f.file_id) try mine.append(a, e);
+        }
+        if (mine.items.len == 0) continue;
+        std.mem.sort(Episode, mine.items, {}, struct {
+            fn lt(_: void, x: Episode, y: Episode) bool {
+                return x.episode < y.episode;
+            }
+        }.lt);
+        const first = mine.items[0];
+        const last = mine.items[mine.items.len - 1];
+        f.season = first.season;
+        f.episode = first.episode;
+        f.ep_label = if (mine.items.len > 1) try std.fmt.allocPrint(a, "{d}-{d}", .{ first.episode, last.episode }) else try std.fmt.allocPrint(a, "{d}", .{first.episode});
+        var t: std.ArrayList(u8) = .empty;
+        for (mine.items, 0..) |e, i| {
+            if (i > 0) try t.appendSlice(a, " + ");
+            try t.appendSlice(a, e.title);
+        }
+        f.ep_title = t.items;
+    }
+}
+
 /// Body for asking the *arr to re-read a file it manages after we replaced it.
 pub fn rescanCommand(a: A, sonarr: bool, item_id: i64) ![]const u8 {
     if (sonarr) return std.fmt.allocPrint(a, "{{\"name\":\"RescanSeries\",\"seriesId\":{d}}}", .{item_id});
@@ -211,6 +272,9 @@ test "sonarr download and rename webhooks" {
     );
     try std.testing.expectEqualStrings("Severance - S02E04", ev.files[0].title);
     try std.testing.expectEqualStrings("Severance", ev.files[0].item_title);
+    try std.testing.expectEqual(@as(i64, 2), ev.files[0].season);
+    try std.testing.expectEqualStrings("4", ev.files[0].ep_label);
+    try std.testing.expectEqualStrings("Woe's Hollow", ev.files[0].ep_title);
     const rn = try parseWebhook(a,
         \\{"series":{"id":3,"title":"Severance"},"eventType":"Rename",
         \\ "renamedEpisodeFiles":[{"previousPath":"/tv/a.mkv","path":"/tv/b.mkv","relativePath":"b.mkv"}]}
@@ -231,4 +295,24 @@ test "radarr movie listing" {
     );
     try std.testing.expectEqual(@as(usize, 1), files.len);
     try std.testing.expectEqualStrings("A (2001)", files[0].title);
+}
+
+test "backfill: episodes matched to files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ser = Series{ .id = 3, .title = "Show" };
+    const files = try parseEpisodeFiles(a,
+        \\[{"id":10,"seasonNumber":1,"relativePath":"Season 01/Show - S01E01E02.mkv","path":"/tv/Show/Season 01/Show - S01E01E02.mkv"},
+        \\ {"id":11,"seasonNumber":1,"relativePath":"Season 01/Show - S01E03.mkv","path":"/tv/Show/Season 01/Show - S01E03.mkv"}]
+    , ser);
+    const eps = try parseEpisodes(a,
+        \\[{"seasonNumber":1,"episodeNumber":2,"title":"Two","episodeFileId":10},{"seasonNumber":1,"episodeNumber":1,"title":"One","episodeFileId":10},
+        \\ {"seasonNumber":1,"episodeNumber":3,"title":"Three","episodeFileId":11},{"seasonNumber":1,"episodeNumber":4,"title":"Missing","episodeFileId":0}]
+    );
+    try attachEpisodes(a, files, eps);
+    try std.testing.expectEqualStrings("1-2", files[0].ep_label);
+    try std.testing.expectEqualStrings("One + Two", files[0].ep_title);
+    try std.testing.expectEqual(@as(i64, 3), files[1].episode);
+    try std.testing.expectEqual(@as(i64, 1), files[1].season);
 }

@@ -61,6 +61,10 @@ pub const Media = struct {
     plan: []const u8,
     note: []const u8,
     updated: i64,
+    season: i64 = -1,
+    episode: i64 = 0,
+    ep_label: []const u8 = "",
+    ep_title: []const u8 = "",
 };
 
 pub const Job = struct {
@@ -83,14 +87,20 @@ pub const Store = struct {
         var s = Store{ .db = try Db.open(path) };
         try s.db.exec(schema);
         // Migrations for columns added after the first release.
-        if ((try s.db.int("SELECT count(*) FROM pragma_table_info('media') WHERE name='item_title'", .{})).? == 0) {
-            try s.db.exec("ALTER TABLE media ADD COLUMN item_title TEXT NOT NULL DEFAULT ''");
-        }
+        try s.addColumn("item_title", "ALTER TABLE media ADD COLUMN item_title TEXT NOT NULL DEFAULT ''");
+        try s.addColumn("season", "ALTER TABLE media ADD COLUMN season INTEGER NOT NULL DEFAULT -1");
+        try s.addColumn("episode", "ALTER TABLE media ADD COLUMN episode INTEGER NOT NULL DEFAULT 0");
+        try s.addColumn("ep_label", "ALTER TABLE media ADD COLUMN ep_label TEXT NOT NULL DEFAULT ''");
+        try s.addColumn("ep_title", "ALTER TABLE media ADD COLUMN ep_title TEXT NOT NULL DEFAULT ''");
         try s.db.exec("CREATE INDEX IF NOT EXISTS media_item ON media(instance_id, arr_item_id)");
         // Work interrupted by a restart is picked up again.
         try s.db.run("UPDATE jobs SET state='queued', worker='', progress=0 WHERE state='running'", .{});
         try s.db.run("UPDATE media SET status='probe' WHERE status='probing'", .{});
         return s;
+    }
+
+    fn addColumn(self: *Store, name: []const u8, ddl: [:0]const u8) !void {
+        if ((try self.db.int("SELECT count(*) FROM pragma_table_info('media') WHERE name=?", .{name})).? == 0) try self.db.exec(ddl);
     }
 
     // ------------------------------------------------------------ settings
@@ -217,7 +227,7 @@ pub const Store = struct {
 
     // ------------------------------------------------------------ media
 
-    const media_cols = "id,instance_id,arr_item_id,title,path,status,audio,plan,note,updated";
+    const media_cols = "id,instance_id,arr_item_id,title,path,status,audio,plan,note,updated,season,episode,ep_label,ep_title";
 
     fn rowMedia(a: A, st: anytype) !Media {
         return .{
@@ -231,6 +241,10 @@ pub const Store = struct {
             .plan = try a.dupe(u8, st.text(7)),
             .note = try a.dupe(u8, st.text(8)),
             .updated = st.int(9),
+            .season = st.int(10),
+            .episode = st.int(11),
+            .ep_label = try a.dupe(u8, st.text(12)),
+            .ep_title = try a.dupe(u8, st.text(13)),
         };
     }
 
@@ -262,6 +276,11 @@ pub const Store = struct {
     /// Refresh which movie/series a known file belongs to, without touching its status.
     pub fn setMediaItem(self: *Store, path: []const u8, arr_item_id: i64, item_title: []const u8) !void {
         try self.db.run("UPDATE media SET arr_item_id=?, item_title=? WHERE path=?", .{ arr_item_id, item_title, path });
+    }
+
+    pub fn setMediaEpisode(self: *Store, path: []const u8, season: i64, episode: i64, label: []const u8, title: []const u8) !void {
+        if (season < 0 and label.len == 0) return;
+        try self.db.run("UPDATE media SET season=?, episode=?, ep_label=?, ep_title=? WHERE path=?", .{ season, episode, label, title, path });
     }
 
     pub fn setMediaStatus(self: *Store, id: i64, status: []const u8, note: []const u8) !void {
@@ -358,7 +377,7 @@ pub const Store = struct {
 
     /// Files of one movie/series, in path order (seasons and episodes sort naturally).
     pub fn itemFiles(self: *Store, a: A, instance_id: i64, item_id: i64) ![]Media {
-        var st = try self.db.prepare("SELECT " ++ media_cols ++ " FROM media WHERE instance_id=? AND arr_item_id=? ORDER BY path", .{ instance_id, item_id });
+        var st = try self.db.prepare("SELECT " ++ media_cols ++ " FROM media WHERE instance_id=? AND arr_item_id=? ORDER BY season<=0, season DESC, episode, path", .{ instance_id, item_id });
         defer st.deinit();
         var out: std.ArrayList(Media) = .empty;
         while (try st.step()) try out.append(a, try rowMedia(a, &st));
@@ -369,12 +388,13 @@ pub const Store = struct {
         return (try self.db.text(a, "SELECT max(CASE WHEN item_title<>'' THEN item_title ELSE title END) FROM media WHERE instance_id=? AND arr_item_id=?", .{ instance_id, item_id })) orelse "";
     }
 
-    /// Queue every file needing tracks; optionally limited to one movie/series.
-    pub fn enqueueNeeds(self: *Store, instance_id: ?i64, item_id: ?i64) !void {
+    /// Queue every file needing tracks; optionally limited to one movie/series, or one season of it.
+    pub fn enqueueNeeds(self: *Store, instance_id: ?i64, item_id: ?i64, season: ?i64) !void {
         const now = sys.nowSec();
         if (instance_id) |iid| {
-            try self.db.run("INSERT INTO jobs(media_id,state,created) SELECT id,'queued',? FROM media WHERE status='needs' AND instance_id=? AND arr_item_id=?", .{ now, iid, item_id.? });
-            try self.db.run("UPDATE media SET status='queued' WHERE status='needs' AND instance_id=? AND arr_item_id=?", .{ iid, item_id.? });
+            const s: i64 = season orelse -2;
+            try self.db.run("INSERT INTO jobs(media_id,state,created) SELECT id,'queued',? FROM media WHERE status='needs' AND instance_id=? AND arr_item_id=? AND (?=-2 OR season=?)", .{ now, iid, item_id.?, s, s });
+            try self.db.run("UPDATE media SET status='queued' WHERE status='needs' AND instance_id=? AND arr_item_id=? AND (?=-2 OR season=?)", .{ iid, item_id.?, s, s });
         } else {
             try self.db.run("INSERT INTO jobs(media_id,state,created) SELECT id,'queued',? FROM media WHERE status='needs'", .{now});
             try self.db.run("UPDATE media SET status='queued' WHERE status='needs'", .{});
