@@ -70,7 +70,7 @@ pub const App = struct {
 
     fn topicsOf(p: ui.Page) []const Topic {
         return switch (p) {
-            .library => &.{ .library, .queue },
+            .movies, .series, .item => &.{ .library, .queue },
             .queue, .history => &.{ .queue, .library },
             .workers => &.{ .workers, .queue },
             .connections, .profiles, .general => &.{.settings},
@@ -121,6 +121,8 @@ pub const App = struct {
 
     fn parseParams(a: A, query: []const u8) ui.Params {
         var p = ui.Params{};
+        if (http.findParam(a, query, "i")) |v| p.inst = std.fmt.parseInt(i64, v, 10) catch 0;
+        if (http.findParam(a, query, "item")) |v| p.item = std.fmt.parseInt(i64, v, 10) catch 0;
         if (http.findParam(a, query, "f")) |f| p.filter = std.meta.stringToEnum(store_mod.Store.MediaFilter, f) orelse .all;
         if (http.findParam(a, query, "q")) |q| p.search = q;
         if (http.findParam(a, query, "p")) |v| p.page = std.fmt.parseInt(i64, v, 10) catch 0;
@@ -160,7 +162,7 @@ pub const App = struct {
         const get = std.mem.eql(u8, r.method, "GET");
         const host = r.header("host") orelse "localhost";
         if (get) {
-            if (std.mem.eql(u8, r.path, "/")) return c.redirect("/library");
+            if (std.mem.eql(u8, r.path, "/") or std.mem.eql(u8, r.path, "/library")) return c.redirect("/movies");
             if (std.mem.eql(u8, r.path, "/static/datastar.js")) return c.respondHeaders(200, "text/javascript", ui.datastar_js, "Cache-Control: public, max-age=31536000, immutable\r\n");
             if (std.mem.eql(u8, r.path, "/static/app.css")) return c.respondHeaders(200, "text/css", ui.css, "Cache-Control: public, max-age=31536000, immutable\r\n");
             if (pageFor(r.path)) |p| {
@@ -242,8 +244,16 @@ pub const App = struct {
         const obj = it.next() orelse return;
         const second = it.next() orelse return;
         if (std.mem.eql(u8, obj, "library") and std.mem.eql(u8, second, "process-all")) {
-            try self.store.db.run("INSERT INTO jobs(media_id,state,created) SELECT id,'queued',? FROM media WHERE status='needs'", .{sys.nowSec()});
-            try self.store.db.run("UPDATE media SET status='queued' WHERE status='needs'", .{});
+            try self.store.enqueueNeeds(null, null);
+            self.notify(.library);
+            self.notify(.queue);
+            return self.runner.kick();
+        }
+        // group/<instance>/<item>/process
+        if (std.mem.eql(u8, obj, "group")) {
+            const iid = std.fmt.parseInt(i64, second, 10) catch return;
+            const item = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
+            try self.store.enqueueNeeds(iid, item);
             self.notify(.library);
             self.notify(.queue);
             return self.runner.kick();
@@ -315,22 +325,26 @@ pub const App = struct {
     /// Record a file reported by an *arr. `force` re-evaluates files we already know.
     fn ingest(self: *App, a: A, inst: store_mod.Instance, f: arr.File, force: bool) !void {
         const path = try inst.localPath(a, f.path);
+        const item_title = if (f.item_title.len > 0) f.item_title else f.title;
         if (!force) {
             if (try self.store.mediaByPath(a, path)) |m| {
-                if (!std.mem.eql(u8, m.status, "error")) return;
+                if (!std.mem.eql(u8, m.status, "error") and !std.mem.eql(u8, m.status, "skipped")) {
+                    return self.store.setMediaItem(path, f.item_id, item_title);
+                }
             }
         }
-        if (!std.mem.endsWith(u8, path, ".mkv")) {
-            _ = try self.store.upsertMedia(inst.id, f.item_id, f.title, path, "skipped", "only MKV files are processed for now");
-            return;
-        }
         const prof = (try self.store.profile(a, inst.profile_id)) orelse return error.NoProfile;
+        // Compatible files are fine in any container; only files needing work must be MKV.
         if (media.hintPlayable(prof, f.codec_hint, f.channels_hint) orelse false) {
-            const id = try self.store.upsertMedia(inst.id, f.item_id, f.title, path, "ok", "compatible according to the *arr");
+            const id = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "ok", "compatible according to the *arr");
             try self.store.db.run("UPDATE media SET audio=?, plan='' WHERE id=?", .{ try std.fmt.allocPrint(a, "{s} {d:.1}", .{ f.codec_hint, f.channels_hint }), id });
             return;
         }
-        _ = try self.store.upsertMedia(inst.id, f.item_id, f.title, path, "probe", "");
+        if (!std.mem.endsWith(u8, path, ".mkv")) {
+            _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "skipped", "not MKV: only MKV files are processed for now");
+            return;
+        }
+        _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "probe", "");
     }
 
     // ------------------------------------------------------------ probing
@@ -387,6 +401,7 @@ pub const App = struct {
         const adds = try media.plan(a, pr.tracks, prof);
         const audio = try media.describeTracks(a, pr.tracks);
         if (adds.len == 0) return self.store.setMediaProbe(id, "ok", audio, "", "");
+        if (std.mem.indexOf(u8, pr.format, "matroska") == null) return self.store.setMediaProbe(id, "skipped", audio, try media.describePlan(a, adds), "not MKV: only MKV files are processed for now");
         try self.store.setMediaProbe(id, "needs", audio, try media.describePlan(a, adds), "");
         if (inst.auto) {
             try self.store.enqueueJob(id);

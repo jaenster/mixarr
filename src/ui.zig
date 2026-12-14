@@ -50,11 +50,13 @@ pub const H = struct {
     }
 };
 
-pub const Page = enum { library, queue, history, workers, connections, profiles, general };
+pub const Page = enum { movies, series, item, queue, history, workers, connections, profiles, general };
 
 pub fn pageTitle(p: Page) []const u8 {
     return switch (p) {
-        .library => "Library",
+        .movies => "Movies",
+        .series => "Series",
+        .item => "Files",
         .queue => "Queue",
         .history => "History",
         .workers => "Workers",
@@ -66,7 +68,9 @@ pub fn pageTitle(p: Page) []const u8 {
 
 pub fn pagePath(p: Page) []const u8 {
     return switch (p) {
-        .library => "/library",
+        .movies => "/movies",
+        .series => "/series",
+        .item => "/library/item",
         .queue => "/activity/queue",
         .history => "/activity/history",
         .workers => "/workers",
@@ -82,10 +86,11 @@ pub fn document(a: A, app: *App, p: Page, query: []const u8, main_html: []const 
     h.raw("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     h.f("<title>{s} - Mixarr</title>", .{pageTitle(p)});
     h.f("<link rel=\"stylesheet\" href=\"/static/app.css?v={x}\"><script type=\"module\" src=\"/static/datastar.js?v={x}\"></script></head><body>", .{ css_ver, js_ver });
-    h.raw("<header class=\"top\"><a class=\"logo\" href=\"/library\">Mixarr</a><span class=\"tag\">adds the audio tracks your devices can play</span></header>");
+    h.raw("<header class=\"top\"><a class=\"logo\" href=\"/movies\">Mixarr</a><span class=\"tag\">adds the audio tracks your devices can play</span></header>");
     h.raw("<nav class=\"side\">");
     const c = app.store.counts() catch store_mod.Store.Counts{};
-    navItem(&h, p, .library, "Library", c.needs);
+    navItem(&h, if (p == .item) .movies else p, .movies, "Movies", c.needs_movies);
+    navItem(&h, p, .series, "Series", c.needs_series);
     h.raw("<div class=\"navgroup\">Activity</div>");
     navItem(&h, p, .queue, "Queue", c.queued + c.running);
     navItem(&h, p, .history, "History", 0);
@@ -129,7 +134,7 @@ fn statusPill(h: *H, s: []const u8) void {
     else if (std.mem.eql(u8, s, "processing"))
         "Processing"
     else if (std.mem.eql(u8, s, "skipped"))
-        "Skipped"
+        "Not MKV"
     else if (std.mem.eql(u8, s, "error"))
         "Error"
     else
@@ -154,13 +159,17 @@ pub const Params = struct {
     search: []const u8 = "",
     page: i64 = 0,
     edit: i64 = -1,
+    inst: i64 = 0,
+    item: i64 = 0,
 };
 
 pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
     var h = H{ .a = a };
     h.f("<main id=\"main\" class=\"page-{s}\">", .{@tagName(p)});
     switch (p) {
-        .library => try library(&h, app, q),
+        .movies => try groupsPage(&h, app, q, .movies),
+        .series => try groupsPage(&h, app, q, .series),
+        .item => try itemPage(&h, app, q),
         .queue => try queue(&h, app),
         .history => try historyPage(&h, app),
         .workers => try workers(&h, app, host),
@@ -174,38 +183,121 @@ pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
 
 const page_size = 100;
 
-fn library(h: *H, app: *App, q: Params) !void {
+fn filterLink(h: *H, p: Page, cur: Params, f: store_mod.Store.MediaFilter, label: []const u8, n: i64) void {
+    h.f("<a class=\"{s}\" href=\"{s}?f={s}&amp;q=", .{ if (f == cur.filter) "on" else "", pagePath(p), @tagName(f) });
+    h.esc(cur.search);
+    h.f("\">{s} <b>{d}</b></a>", .{ label, n });
+}
+
+/// Summary pill for a movie/series: the most actionable state wins.
+fn groupPill(h: *H, g: store_mod.Store.Group) void {
+    if (g.busy > 0) return h.f("<span class=\"pill processing\">{d} in progress</span>", .{g.busy});
+    if (g.needs > 0) return h.f("<span class=\"pill needs\">{d} need{s} tracks</span>", .{ g.needs, if (g.needs == 1) "s" else "" });
+    if (g.errors > 0) return h.f("<span class=\"pill error\">{d} error{s}</span>", .{ g.errors, if (g.errors == 1) "" else "s" });
+    if (g.ok == g.files) return h.raw("<span class=\"pill ok\">OK</span>");
+    if (g.skipped > 0) return h.f("<span class=\"pill skipped\">{d} not MKV</span>", .{g.skipped});
+    h.raw("<span class=\"pill\">-</span>");
+}
+
+fn groupsPage(h: *H, app: *App, q: Params, p: Page) !void {
     const a = h.a;
-    h.raw("<div class=\"toolbar\"><h1>Library</h1><div class=\"filters\">");
+    const kind: []const u8 = if (p == .series) "sonarr" else "radarr";
+    h.f("<div class=\"toolbar\"><h1>{s}</h1><div class=\"filters\">", .{pageTitle(p)});
     const filters = [_]struct { f: store_mod.Store.MediaFilter, l: []const u8 }{
-        .{ .f = .all, .l = "All" }, .{ .f = .needs, .l = "Needs tracks" }, .{ .f = .queued, .l = "In progress" },
-        .{ .f = .ok, .l = "OK" },   .{ .f = .@"error", .l = "Errors" },
+        .{ .f = .all, .l = "All" },         .{ .f = .needs, .l = "Needs tracks" }, .{ .f = .queued, .l = "In progress" },
+        .{ .f = .ok, .l = "OK" },           .{ .f = .skipped, .l = "Not MKV" },    .{ .f = .@"error", .l = "Errors" },
     };
-    for (filters) |x| {
-        const n = try app.store.mediaCount(a, x.f, q.search);
-        h.f("<a class=\"{s}\" href=\"/library?f={s}&amp;q=", .{ if (x.f == q.filter) "on" else "", @tagName(x.f) });
-        h.esc(q.search);
-        h.f("\">{s} <b>{d}</b></a>", .{ x.l, n });
-    }
-    h.raw("</div><form class=\"search\" method=\"get\" action=\"/library\">");
+    for (filters) |x| filterLink(h, p, q, x.f, x.l, try app.store.groupCount(a, kind, x.f, q.search));
+    h.f("</div><form class=\"search\" method=\"get\" action=\"{s}\">", .{pagePath(p)});
     h.f("<input type=\"hidden\" name=\"f\" value=\"{s}\">", .{@tagName(q.filter)});
-    h.wrap("<input type=\"search\" name=\"q\" placeholder=\"Search titles\" value=\"", q.search, "\"></form>");
-    if (q.filter == .needs) post(h, "/act/library/process-all", "Process all", "primary", null);
+    h.wrap("<input type=\"search\" name=\"q\" placeholder=\"Search\" value=\"", q.search, "\"></form>");
+    if (q.filter == .needs) post(h, "/act/library/process-all", "Process all", "primary", "Queue every file that needs tracks (movies and series)?");
     h.raw("</div>");
 
-    const total = try app.store.mediaCount(a, q.filter, q.search);
-    const rows = try app.store.mediaPage(a, q.filter, q.search, q.page * page_size, page_size);
+    const total = try app.store.groupCount(a, kind, q.filter, q.search);
     if (total == 0) {
-        h.raw("<div class=\"empty\">Nothing here yet. Add Sonarr/Radarr under <a href=\"/settings/connections\">Settings &rsaquo; Connections</a>, then run a backfill or wait for the next import.</div>");
+        h.raw("<div class=\"empty\">Nothing here. Connect Sonarr/Radarr under <a href=\"/settings/connections\">Settings &rsaquo; Connections</a> and run a backfill, or pick another filter.</div>");
         return;
     }
+    const rows = try app.store.groups(a, kind, q.filter, q.search, q.page * page_size, page_size);
     const insts = try app.store.instances(a);
-    h.raw("<table class=\"grid\"><thead><tr><th>Title</th><th>Source</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
-    for (rows) |m| {
+    const multi = blk: {
+        var n: usize = 0;
+        for (insts) |i| {
+            if (std.mem.eql(u8, i.kind, kind)) n += 1;
+        }
+        break :blk n > 1;
+    };
+    h.f("<table class=\"grid\"><thead><tr><th>{s}</th>{s}<th>{s}</th><th>Status</th><th>Plan</th><th></th></tr></thead><tbody>", .{ if (p == .series) "Series" else "Movie", if (multi) "<th>Source</th>" else "", if (p == .series) "Files" else "Audio" });
+    for (rows) |g| {
+        h.f("<tr><td class=\"title\"><a href=\"/library/item?i={d}&amp;item={d}\">", .{ g.instance_id, g.item_id });
+        h.esc(g.title);
+        h.raw("</a></td>");
+        if (multi) {
+            h.raw("<td>");
+            for (insts) |i| if (i.id == g.instance_id) h.esc(i.name);
+            h.raw("</td>");
+        }
+        if (g.files == 1) h.wrap("<td class=\"audio\">", g.audio, "</td>") else h.f("<td class=\"audio\">{d} files</td>", .{g.files});
+        h.raw("<td>");
+        groupPill(h, g);
+        h.raw("</td><td class=\"note\">");
+        if (g.files == 1 and g.plan.len > 0) h.wrap("<div class=\"plan\">", g.plan, "</div>");
+        h.raw("</td><td class=\"actions\">");
+        var buf: [96]u8 = undefined;
+        if (g.needs > 0) {
+            const label = if (g.needs == 1) "Process" else try std.fmt.allocPrint(a, "Process {d}", .{g.needs});
+            post(h, try std.fmt.bufPrint(&buf, "/act/group/{d}/{d}/process", .{ g.instance_id, g.item_id }), label, "", null);
+        }
+        h.raw("</td></tr>");
+    }
+    h.raw("</tbody></table>");
+    pager(h, p, q, total);
+}
+
+fn pager(h: *H, p: Page, q: Params, total: i64) void {
+    if (total <= page_size) return;
+    h.raw("<div class=\"pager\">");
+    const pages = @divTrunc(total + page_size - 1, page_size);
+    var i: i64 = 0;
+    while (i < pages) : (i += 1) {
+        h.f("<a class=\"{s}\" href=\"{s}?f={s}&amp;p={d}&amp;q=", .{ if (i == q.page) "on" else "", pagePath(p), @tagName(q.filter), i });
+        h.esc(q.search);
+        h.f("\">{d}</a>", .{i + 1});
+    }
+    h.raw("</div>");
+}
+
+/// Strip the series/movie prefix from a file title ("Severance - S02E04" -> "S02E04").
+fn shortTitle(full: []const u8, item: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, full, item) and full.len > item.len + 3 and std.mem.startsWith(u8, full[item.len..], " - ")) return full[item.len + 3 ..];
+    return full;
+}
+
+fn itemPage(h: *H, app: *App, q: Params) !void {
+    const a = h.a;
+    const inst = (try app.store.instance(a, q.inst)) orelse return h.raw("<div class=\"empty\">Unknown item.</div>");
+    const title = try app.store.itemTitle(a, q.inst, q.item);
+    const files = try app.store.itemFiles(a, q.inst, q.item);
+    const back: Page = if (inst.isSonarr()) .series else .movies;
+    h.f("<div class=\"toolbar\"><a class=\"btn ghost\" href=\"{s}\">&larr; {s}</a><h1>", .{ pagePath(back), pageTitle(back) });
+    h.esc(title);
+    h.wrap("</h1><span class=\"pill\">", inst.name, "</span>");
+    var needs: usize = 0;
+    for (files) |m| {
+        if (std.mem.eql(u8, m.status, "needs")) needs += 1;
+    }
+    if (needs > 0) {
+        var buf: [96]u8 = undefined;
+        const label = if (needs == 1) "Process" else try std.fmt.allocPrint(a, "Process {d}", .{needs});
+        post(h, try std.fmt.bufPrint(&buf, "/act/group/{d}/{d}/process", .{ q.inst, q.item }), label, "primary", null);
+    }
+    h.raw("</div>");
+    if (files.len == 0) return h.raw("<div class=\"empty\">No files known for this item.</div>");
+    h.raw("<table class=\"grid\"><thead><tr><th>File</th><th>Audio</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>");
+    for (files) |m| {
         h.wrap("<tr><td class=\"title\" title=\"", m.path, "\">");
-        h.esc(m.title);
-        h.raw("</td><td>");
-        for (insts) |i| if (i.id == m.instance_id) h.esc(i.name);
+        h.esc(shortTitle(m.title, title));
         h.wrap("</td><td class=\"audio\">", m.audio, "</td><td>");
         statusPill(h, m.status);
         h.raw("</td><td class=\"note\">");
@@ -218,17 +310,6 @@ fn library(h: *H, app: *App, q: Params) !void {
         h.raw("</td></tr>");
     }
     h.raw("</tbody></table>");
-    if (total > page_size) {
-        h.raw("<div class=\"pager\">");
-        const pages = @divTrunc(total + page_size - 1, page_size);
-        var i: i64 = 0;
-        while (i < pages) : (i += 1) {
-            h.f("<a class=\"{s}\" href=\"/library?f={s}&amp;p={d}&amp;q=", .{ if (i == q.page) "on" else "", @tagName(q.filter), i });
-            h.esc(q.search);
-            h.f("\">{d}</a>", .{i + 1});
-        }
-        h.raw("</div>");
-    }
 }
 
 fn queue(h: *H, app: *App) !void {

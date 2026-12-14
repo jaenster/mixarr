@@ -7,6 +7,8 @@ pub const File = struct {
     path: []const u8,
     prev_path: []const u8 = "",
     title: []const u8,
+    /// Movie "Title (Year)" or series title: what the file is grouped under.
+    item_title: []const u8 = "",
     item_id: i64,
     codec_hint: []const u8 = "",
     channels_hint: f64 = 0,
@@ -72,12 +74,13 @@ fn fileTitle(a: A, prefix: []const u8, file: Value) ![]const u8 {
     return std.fmt.allocPrint(a, "{s} - {s}", .{ prefix, name });
 }
 
-fn fileFrom(f: Value, title: []const u8, item_id: i64) File {
+fn fileFrom(f: Value, title: []const u8, item_title: []const u8, item_id: i64) File {
     const mi = get(f, "mediaInfo");
     return .{
         .path = str(f, "path"),
         .prev_path = str(f, "previousPath"),
         .title = title,
+        .item_title = item_title,
         .item_id = item_id,
         .codec_hint = str(mi, "audioCodec"),
         .channels_hint = float(mi, "audioChannels"),
@@ -93,6 +96,7 @@ pub fn parseWebhook(a: A, body: []const u8) !Event {
     const series = get(root, "series");
     const is_movie = movie == .object;
     const item_id = if (is_movie) int(movie, "id") else int(series, "id");
+    const item_title = if (is_movie) try movieTitle(a, movie) else str(series, "title");
 
     const kind: Kind = if (std.mem.eql(u8, et, "Test"))
         .@"test"
@@ -109,18 +113,18 @@ pub fn parseWebhook(a: A, body: []const u8) !Event {
         .import, .delete => {
             const title = if (is_movie) try movieTitle(a, movie) else try episodeTitle(a, series, get(root, "episodes"), get(root, "episodeFile"));
             const single = get(root, if (is_movie) "movieFile" else "episodeFile");
-            if (single == .object) try files.append(a, fileFrom(single, title, item_id));
+            if (single == .object) try files.append(a, fileFrom(single, title, item_title, item_id));
             const multi = get(root, "episodeFiles");
             if (multi == .array) for (multi.array.items) |f| {
                 if (single == .object and std.mem.eql(u8, str(f, "path"), str(single, "path"))) continue;
-                try files.append(a, fileFrom(f, try fileTitle(a, str(series, "title"), f), item_id));
+                try files.append(a, fileFrom(f, try fileTitle(a, str(series, "title"), f), item_title, item_id));
             };
         },
         .rename => {
             const list = get(root, if (is_movie) "renamedMovieFiles" else "renamedEpisodeFiles");
             if (list == .array) for (list.array.items) |f| {
                 const title = if (is_movie) try movieTitle(a, movie) else try fileTitle(a, str(series, "title"), f);
-                try files.append(a, fileFrom(f, title, item_id));
+                try files.append(a, fileFrom(f, title, item_title, item_id));
             };
         },
         .@"test", .ignore => {},
@@ -141,7 +145,8 @@ pub fn parseMovies(a: A, body: []const u8) ![]File {
     for (root.array.items) |m| {
         const f = get(m, "movieFile");
         if (f != .object) continue;
-        const file = fileFrom(f, try movieTitle(a, m), int(m, "id"));
+        const t = try movieTitle(a, m);
+        const file = fileFrom(f, t, t, int(m, "id"));
         if (file.path.len > 0) try out.append(a, file);
     }
     return out.items;
@@ -164,7 +169,7 @@ pub fn parseEpisodeFiles(a: A, body: []const u8, series: Series) ![]File {
     var out: std.ArrayList(File) = .empty;
     if (root != .array) return error.UnexpectedResponse;
     for (root.array.items) |f| {
-        const file = fileFrom(f, try fileTitle(a, series.title, f), series.id);
+        const file = fileFrom(f, try fileTitle(a, series.title, f), series.title, series.id);
         if (file.path.len > 0) try out.append(a, file);
     }
     return out.items;
@@ -205,6 +210,7 @@ test "sonarr download and rename webhooks" {
         \\ "eventType":"Download"}
     );
     try std.testing.expectEqualStrings("Severance - S02E04", ev.files[0].title);
+    try std.testing.expectEqualStrings("Severance", ev.files[0].item_title);
     const rn = try parseWebhook(a,
         \\{"series":{"id":3,"title":"Severance"},"eventType":"Rename",
         \\ "renamedEpisodeFiles":[{"previousPath":"/tv/a.mkv","path":"/tv/b.mkv","relativePath":"b.mkv"}]}

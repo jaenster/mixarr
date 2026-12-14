@@ -82,6 +82,11 @@ pub const Store = struct {
     pub fn open(path: [:0]const u8) !Store {
         var s = Store{ .db = try Db.open(path) };
         try s.db.exec(schema);
+        // Migrations for columns added after the first release.
+        if ((try s.db.int("SELECT count(*) FROM pragma_table_info('media') WHERE name='item_title'", .{})).? == 0) {
+            try s.db.exec("ALTER TABLE media ADD COLUMN item_title TEXT NOT NULL DEFAULT ''");
+        }
+        try s.db.exec("CREATE INDEX IF NOT EXISTS media_item ON media(instance_id, arr_item_id)");
         // Work interrupted by a restart is picked up again.
         try s.db.run("UPDATE jobs SET state='queued', worker='', progress=0 WHERE state='running'", .{});
         try s.db.run("UPDATE media SET status='probe' WHERE status='probing'", .{});
@@ -244,14 +249,19 @@ pub const Store = struct {
     }
 
     /// Insert or refresh a media row; returns its id. Keeps it out of the way of a running job.
-    pub fn upsertMedia(self: *Store, instance_id: i64, arr_item_id: i64, title: []const u8, path: []const u8, status: []const u8, note: []const u8) !i64 {
+    pub fn upsertMedia(self: *Store, instance_id: i64, arr_item_id: i64, item_title: []const u8, title: []const u8, path: []const u8, status: []const u8, note: []const u8) !i64 {
         try self.db.run(
-            \\INSERT INTO media(instance_id,arr_item_id,title,path,status,note,updated) VALUES(?,?,?,?,?,?,?)
+            \\INSERT INTO media(instance_id,arr_item_id,item_title,title,path,status,note,updated) VALUES(?,?,?,?,?,?,?,?)
             \\ON CONFLICT(path) DO UPDATE SET instance_id=excluded.instance_id, arr_item_id=excluded.arr_item_id,
-            \\  title=excluded.title, note=excluded.note, updated=excluded.updated,
+            \\  item_title=excluded.item_title, title=excluded.title, note=excluded.note, updated=excluded.updated,
             \\  status=CASE WHEN media.status IN ('queued','processing') THEN media.status ELSE excluded.status END
-        , .{ instance_id, arr_item_id, title, path, status, note, sys.nowSec() });
+        , .{ instance_id, arr_item_id, item_title, title, path, status, note, sys.nowSec() });
         return (try self.db.int("SELECT id FROM media WHERE path=?", .{path})).?;
+    }
+
+    /// Refresh which movie/series a known file belongs to, without touching its status.
+    pub fn setMediaItem(self: *Store, path: []const u8, arr_item_id: i64, item_title: []const u8) !void {
+        try self.db.run("UPDATE media SET arr_item_id=?, item_title=? WHERE path=?", .{ arr_item_id, item_title, path });
     }
 
     pub fn setMediaStatus(self: *Store, id: i64, status: []const u8, note: []const u8) !void {
@@ -279,32 +289,96 @@ pub const Store = struct {
         return null;
     }
 
-    pub const MediaFilter = enum { all, needs, queued, ok, @"error" };
+    pub const MediaFilter = enum { all, needs, queued, ok, skipped, @"error" };
 
-    fn filterSql(f: MediaFilter) []const u8 {
+    /// A movie or series: all files of one *arr item.
+    pub const Group = struct {
+        instance_id: i64,
+        item_id: i64,
+        title: []const u8,
+        files: i64,
+        needs: i64,
+        busy: i64,
+        ok: i64,
+        skipped: i64,
+        errors: i64,
+        /// Audio/plan of the file when the group has exactly one (typical for movies).
+        audio: []const u8,
+        plan: []const u8,
+    };
+
+    const group_select =
+        \\SELECT m.instance_id, m.arr_item_id, max(CASE WHEN m.item_title<>'' THEN m.item_title ELSE m.title END) AS t, count(*),
+        \\  sum(m.status='needs'), sum(m.status IN ('queued','processing','probe','probing')), sum(m.status IN ('ok','done')),
+        \\  sum(m.status='skipped'), sum(m.status='error'),
+        \\  CASE WHEN count(*)=1 THEN max(m.audio) ELSE '' END, CASE WHEN count(*)=1 THEN max(m.plan) ELSE '' END
+        \\FROM media m JOIN instances i ON i.id=m.instance_id
+        \\WHERE i.kind=? AND (m.item_title LIKE ? OR m.title LIKE ?)
+        \\GROUP BY m.instance_id, m.arr_item_id
+    ;
+
+    fn havingSql(f: MediaFilter) []const u8 {
         return switch (f) {
             .all => "1=1",
-            .needs => "status IN ('needs')",
-            .queued => "status IN ('queued','processing','probe','probing')",
-            .ok => "status IN ('ok','done')",
-            .@"error" => "status IN ('error','skipped')",
+            .needs => "sum(m.status='needs')>0",
+            .queued => "sum(m.status IN ('queued','processing','probe','probing'))>0",
+            .ok => "sum(m.status IN ('ok','done'))=count(*)",
+            .skipped => "sum(m.status='skipped')>0",
+            .@"error" => "sum(m.status='error')>0",
         };
     }
 
-    pub fn mediaPage(self: *Store, a: A, f: MediaFilter, search: []const u8, offset: i64, limit: i64) ![]Media {
+    pub fn groups(self: *Store, a: A, kind: []const u8, f: MediaFilter, search: []const u8, offset: i64, limit: i64) ![]Group {
         const like = try std.fmt.allocPrint(a, "%{s}%", .{search});
-        const sql = try std.fmt.allocPrint(a, "SELECT " ++ media_cols ++ " FROM media WHERE {s} AND title LIKE ? ORDER BY title LIMIT ? OFFSET ?", .{filterSql(f)});
-        var st = try self.db.prepare(sql, .{ like, limit, offset });
+        const sql = try std.fmt.allocPrint(a, group_select ++ " HAVING {s} ORDER BY t COLLATE NOCASE LIMIT ? OFFSET ?", .{havingSql(f)});
+        var st = try self.db.prepare(sql, .{ kind, like, like, limit, offset });
+        defer st.deinit();
+        var out: std.ArrayList(Group) = .empty;
+        while (try st.step()) try out.append(a, .{
+            .instance_id = st.int(0),
+            .item_id = st.int(1),
+            .title = try a.dupe(u8, st.text(2)),
+            .files = st.int(3),
+            .needs = st.int(4),
+            .busy = st.int(5),
+            .ok = st.int(6),
+            .skipped = st.int(7),
+            .errors = st.int(8),
+            .audio = try a.dupe(u8, st.text(9)),
+            .plan = try a.dupe(u8, st.text(10)),
+        });
+        return out.items;
+    }
+
+    pub fn groupCount(self: *Store, a: A, kind: []const u8, f: MediaFilter, search: []const u8) !i64 {
+        const like = try std.fmt.allocPrint(a, "%{s}%", .{search});
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) FROM (" ++ group_select ++ " HAVING {s})", .{havingSql(f)});
+        return (try self.db.int(sql, .{ kind, like, like })).?;
+    }
+
+    /// Files of one movie/series, in path order (seasons and episodes sort naturally).
+    pub fn itemFiles(self: *Store, a: A, instance_id: i64, item_id: i64) ![]Media {
+        var st = try self.db.prepare("SELECT " ++ media_cols ++ " FROM media WHERE instance_id=? AND arr_item_id=? ORDER BY path", .{ instance_id, item_id });
         defer st.deinit();
         var out: std.ArrayList(Media) = .empty;
         while (try st.step()) try out.append(a, try rowMedia(a, &st));
         return out.items;
     }
 
-    pub fn mediaCount(self: *Store, a: A, f: MediaFilter, search: []const u8) !i64 {
-        const like = try std.fmt.allocPrint(a, "%{s}%", .{search});
-        const sql = try std.fmt.allocPrint(a, "SELECT count(*) FROM media WHERE {s} AND title LIKE ?", .{filterSql(f)});
-        return (try self.db.int(sql, .{like})).?;
+    pub fn itemTitle(self: *Store, a: A, instance_id: i64, item_id: i64) ![]const u8 {
+        return (try self.db.text(a, "SELECT max(CASE WHEN item_title<>'' THEN item_title ELSE title END) FROM media WHERE instance_id=? AND arr_item_id=?", .{ instance_id, item_id })) orelse "";
+    }
+
+    /// Queue every file needing tracks; optionally limited to one movie/series.
+    pub fn enqueueNeeds(self: *Store, instance_id: ?i64, item_id: ?i64) !void {
+        const now = sys.nowSec();
+        if (instance_id) |iid| {
+            try self.db.run("INSERT INTO jobs(media_id,state,created) SELECT id,'queued',? FROM media WHERE status='needs' AND instance_id=? AND arr_item_id=?", .{ now, iid, item_id.? });
+            try self.db.run("UPDATE media SET status='queued' WHERE status='needs' AND instance_id=? AND arr_item_id=?", .{ iid, item_id.? });
+        } else {
+            try self.db.run("INSERT INTO jobs(media_id,state,created) SELECT id,'queued',? FROM media WHERE status='needs'", .{now});
+            try self.db.run("UPDATE media SET status='queued' WHERE status='needs'", .{});
+        }
     }
 
     // ------------------------------------------------------------ jobs
@@ -378,7 +452,7 @@ pub const Store = struct {
         try self.setMediaStatus(mid, "needs", "cancelled");
     }
 
-    pub const Counts = struct { queued: i64 = 0, running: i64 = 0, needs: i64 = 0, errors: i64 = 0 };
+    pub const Counts = struct { queued: i64 = 0, running: i64 = 0, needs: i64 = 0, errors: i64 = 0, needs_movies: i64 = 0, needs_series: i64 = 0 };
 
     pub fn counts(self: *Store) !Counts {
         return .{
@@ -386,6 +460,8 @@ pub const Store = struct {
             .running = (try self.db.int("SELECT count(*) FROM jobs WHERE state='running'", .{})).?,
             .needs = (try self.db.int("SELECT count(*) FROM media WHERE status='needs'", .{})).?,
             .errors = (try self.db.int("SELECT count(*) FROM media WHERE status='error'", .{})).?,
+            .needs_movies = (try self.db.int("SELECT count(*) FROM media m JOIN instances i ON i.id=m.instance_id WHERE m.status='needs' AND i.kind='radarr'", .{})).?,
+            .needs_series = (try self.db.int("SELECT count(*) FROM media m JOIN instances i ON i.id=m.instance_id WHERE m.status='needs' AND i.kind='sonarr'", .{})).?,
         };
     }
 };
@@ -400,15 +476,23 @@ test "store roundtrip" {
     const iid = try s.saveInstance(.{ .id = 0, .kind = "radarr", .name = "Radarr", .url = "http://radarr:7878", .api_key = "k", .remote_prefix = "/movies", .local_prefix = "/media/lib/movies", .profile_id = p.id, .auto = true });
     const inst = (try s.instance(a, iid)).?;
     try std.testing.expectEqualStrings("/media/lib/movies/X (2020)/x.mkv", try inst.localPath(a, "/movies/X (2020)/x.mkv"));
-    const mid = try s.upsertMedia(iid, 5, "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", "");
-    try std.testing.expectEqual(mid, try s.upsertMedia(iid, 5, "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", ""));
+    const mid = try s.upsertMedia(iid, 5, "X (2020)", "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", "");
+    try std.testing.expectEqual(mid, try s.upsertMedia(iid, 5, "X (2020)", "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", ""));
     try s.enqueueJob(mid);
     try s.enqueueJob(mid);
     try std.testing.expectEqual(@as(usize, 1), (try s.activeJobs(a)).len);
     // A webhook during processing must not reset the status.
     try s.setMediaStatus(mid, "processing", "");
-    _ = try s.upsertMedia(iid, 5, "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", "");
+    _ = try s.upsertMedia(iid, 5, "X (2020)", "X (2020)", "/media/lib/movies/X (2020)/x.mkv", "probe", "");
     try std.testing.expectEqualStrings("processing", (try s.mediaById(a, mid)).?.status);
+    _ = try s.upsertMedia(iid, 5, "X (2020)", "X (2020)", "/media/lib/movies/X (2020)/x2.mkv", "needs", "");
+    const g = try s.groups(a, "radarr", .all, "", 0, 10);
+    try std.testing.expectEqual(@as(usize, 1), g.len);
+    try std.testing.expectEqual(@as(i64, 2), g[0].files);
+    try std.testing.expectEqual(@as(i64, 1), g[0].needs);
+    try std.testing.expectEqual(@as(i64, 1), try s.groupCount(a, "radarr", .needs, "X"));
+    try std.testing.expectEqual(@as(i64, 0), try s.groupCount(a, "sonarr", .all, ""));
+    try std.testing.expectEqual(@as(usize, 2), (try s.itemFiles(a, iid, 5)).len);
     try std.testing.expect(!(try s.deleteProfile(p.id)));
     const k1 = try s.secret(a, "api_key");
     try std.testing.expectEqualStrings(k1, try s.secret(a, "api_key"));
