@@ -437,7 +437,9 @@ pub fn muxArgs(arena: Allocator, src: []const u8, enc: ?[]const u8, mode: MuxSou
             try v.add("-default");
         }
     }
-    try v.addAll(&.{ "-max_interleave_delta", "0", "-progress", "pipe:3", "-stats_period", "2", "-nostats" });
+    // Default interleaving (flush after 10 s): "-max_interleave_delta 0" waits for every stream,
+    // so a sparse subtitle track makes ffmpeg buffer minutes of 4K video in memory.
+    try v.addAll(&.{ "-progress", "pipe:3", "-stats_period", "2", "-nostats" });
     try v.addAll(container.muxer());
     try v.add(out);
     return v.list.toOwnedSlice(arena);
