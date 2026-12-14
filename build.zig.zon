@@ -1,0 +1,13 @@
+.{
+    .name = .mixarr,
+    .version = "0.1.0",
+    .fingerprint = 0xd5168a1b593e6834,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .sqlite = .{
+            .url = "https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz",
+            .hash = "N-V-__8AAO-YygBFgwRAcpxN-_iJL8tKhxAkI-a62VlS2HTE",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
