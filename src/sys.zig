@@ -216,3 +216,11 @@ pub fn exists(path: []const u8) bool {
     _ = stat(path) catch return false;
     return true;
 }
+
+/// One-shot monotonic timer fd that becomes readable after `seconds`. Exists only while armed.
+pub fn timerOnce(seconds: i64) !fd_t {
+    const fd: fd_t = @intCast(try check(linux.timerfd_create(.MONOTONIC, .{ .CLOEXEC = true, .NONBLOCK = true })));
+    const spec = linux.itimerspec{ .it_interval = .{ .sec = 0, .nsec = 0 }, .it_value = .{ .sec = @intCast(seconds), .nsec = 0 } };
+    _ = try check(linux.timerfd_settime(fd, .{}, &spec, null));
+    return fd;
+}

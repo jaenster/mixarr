@@ -74,6 +74,8 @@ test {
     std.testing.refAllDecls(@import("ds.zig"));
     std.testing.refAllDecls(@import("store.zig"));
     std.testing.refAllDecls(@import("store.zig").Store);
+    std.testing.refAllDecls(@import("arr.zig"));
+    std.testing.refAllDecls(@import("hclient.zig"));
     std.testing.refAllDecls(@import("db.zig").Db);
     std.testing.refAllDecls(@import("db.zig").Stmt);
 }
