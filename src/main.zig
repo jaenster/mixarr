@@ -128,6 +128,7 @@ test {
     std.testing.refAllDecls(@import("store.zig"));
     std.testing.refAllDecls(@import("arr.zig"));
     std.testing.refAllDecls(@import("hclient.zig"));
+    std.testing.refAllDecls(@import("mserver.zig"));
     std.testing.refAllDecls(@import("proto.zig"));
     std.testing.refAllDecls(@import("peer.zig"));
     std.testing.refAllDecls(@import("loop.zig").Loop);

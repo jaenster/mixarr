@@ -93,6 +93,11 @@ pub const Store = struct {
         try s.addColumn("ep_label", "ALTER TABLE media ADD COLUMN ep_label TEXT NOT NULL DEFAULT ''");
         try s.addColumn("ep_title", "ALTER TABLE media ADD COLUMN ep_title TEXT NOT NULL DEFAULT ''");
         try s.db.exec("CREATE INDEX IF NOT EXISTS media_item ON media(instance_id, arr_item_id)");
+        try s.db.exec(
+            \\CREATE TABLE IF NOT EXISTS servers(
+            \\  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL,
+            \\  token TEXT NOT NULL, path_map TEXT NOT NULL DEFAULT '')
+        );
         // Work interrupted by a restart is picked up again.
         try s.db.run("UPDATE jobs SET state='queued', worker='', progress=0 WHERE state='running'", .{});
         try s.db.run("UPDATE media SET status='probe' WHERE status='probing'", .{});
@@ -223,6 +228,49 @@ pub const Store = struct {
         try self.db.run("DELETE FROM jobs WHERE media_id IN (SELECT id FROM media WHERE instance_id=?)", .{id});
         try self.db.run("DELETE FROM media WHERE instance_id=?", .{id});
         try self.db.run("DELETE FROM instances WHERE id=?", .{id});
+    }
+
+    // ------------------------------------------------------------ media servers
+
+    const srv_cols = "id,kind,name,url,token,path_map";
+
+    fn rowServer(a: A, st: anytype) !Server {
+        return .{
+            .id = st.int(0),
+            .kind = try a.dupe(u8, st.text(1)),
+            .name = try a.dupe(u8, st.text(2)),
+            .url = try a.dupe(u8, st.text(3)),
+            .token = try a.dupe(u8, st.text(4)),
+            .path_map = try a.dupe(u8, st.text(5)),
+        };
+    }
+
+    pub fn servers(self: *Store, a: A) ![]Server {
+        var st = try self.db.prepare("SELECT " ++ srv_cols ++ " FROM servers ORDER BY name", .{});
+        defer st.deinit();
+        var out: std.ArrayList(Server) = .empty;
+        while (try st.step()) try out.append(a, try rowServer(a, &st));
+        return out.items;
+    }
+
+    pub fn server(self: *Store, a: A, id: i64) !?Server {
+        var st = try self.db.prepare("SELECT " ++ srv_cols ++ " FROM servers WHERE id=?", .{id});
+        defer st.deinit();
+        if (try st.step()) return try rowServer(a, &st);
+        return null;
+    }
+
+    pub fn saveServer(self: *Store, s: Server) !i64 {
+        if (s.id == 0) {
+            try self.db.run("INSERT INTO servers(kind,name,url,token,path_map) VALUES(?,?,?,?,?)", .{ s.kind, s.name, s.url, s.token, s.path_map });
+            return self.db.lastId();
+        }
+        try self.db.run("UPDATE servers SET kind=?,name=?,url=?,token=?,path_map=? WHERE id=?", .{ s.kind, s.name, s.url, s.token, s.path_map, s.id });
+        return s.id;
+    }
+
+    pub fn deleteServer(self: *Store, id: i64) !void {
+        try self.db.run("DELETE FROM servers WHERE id=?", .{id});
     }
 
     // ------------------------------------------------------------ media
@@ -472,7 +520,18 @@ pub const Store = struct {
         try self.setMediaStatus(mid, "needs", "cancelled");
     }
 
-    pub const Counts = struct { queued: i64 = 0, running: i64 = 0, needs: i64 = 0, errors: i64 = 0, needs_movies: i64 = 0, needs_series: i64 = 0 };
+    /// Emby, Jellyfin or Plex, told to rescan a file after Mixarr changed it.
+pub const Server = struct {
+    id: i64,
+    kind: []const u8,
+    name: []const u8,
+    url: []const u8,
+    token: []const u8,
+    /// One "mixarr-prefix=server-prefix" per line.
+    path_map: []const u8,
+};
+
+pub const Counts = struct { queued: i64 = 0, running: i64 = 0, needs: i64 = 0, errors: i64 = 0, needs_movies: i64 = 0, needs_series: i64 = 0 };
 
     pub fn counts(self: *Store) !Counts {
         return .{

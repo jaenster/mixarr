@@ -339,29 +339,54 @@ fn addedMeta(v: *Argv, o: usize, a: Add) !void {
     try v.addf("title={s}", .{a.title});
 }
 
-/// Output container; always the same as the source so file names stay valid for the *arr.
+/// Output container. Always the source's own, chosen by file extension, so the
+/// *arr's file record stays valid; the probed format must agree with it.
 pub const Container = enum {
     mkv,
     mp4,
-
-    /// From ffprobe's format_name ("matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2").
-    pub fn fromFormat(format: []const u8) ?Container {
-        if (std.mem.indexOf(u8, format, "matroska") != null) return .mkv;
-        if (std.mem.indexOf(u8, format, "mp4") != null) return .mp4;
-        return null;
-    }
+    mov,
+    // No AVI: ffmpeg writes a wrong stream length for AC3 into AVI headers, so players show a bogus runtime.
+    mpegts,
+    m2ts,
+    mpeg_ps,
+    asf,
 
     pub fn fromPath(path: []const u8) ?Container {
         const e = std.fs.path.extension(path);
-        if (std.ascii.eqlIgnoreCase(e, ".mkv")) return .mkv;
-        if (std.ascii.eqlIgnoreCase(e, ".mp4") or std.ascii.eqlIgnoreCase(e, ".m4v")) return .mp4;
+        const map = [_]struct { e: []const u8, c: Container }{
+            .{ .e = ".mkv", .c = .mkv },     .{ .e = ".mp4", .c = .mp4 },     .{ .e = ".m4v", .c = .mp4 },
+            .{ .e = ".mov", .c = .mov },     .{ .e = ".ts", .c = .mpegts },
+            .{ .e = ".m2ts", .c = .m2ts },   .{ .e = ".mts", .c = .m2ts },    .{ .e = ".mpg", .c = .mpeg_ps },
+            .{ .e = ".mpeg", .c = .mpeg_ps }, .{ .e = ".vob", .c = .mpeg_ps }, .{ .e = ".wmv", .c = .asf },
+            .{ .e = ".asf", .c = .asf },
+        };
+        for (map) |m| if (std.ascii.eqlIgnoreCase(e, m.e)) return m.c;
         return null;
     }
 
-    pub fn ext(c: Container) []const u8 {
+    /// Does ffprobe's format_name match this container?
+    pub fn matches(c: Container, format: []const u8) bool {
+        const want: []const u8 = switch (c) {
+            .mkv => "matroska",
+            .mp4, .mov => "mp4",
+            .mpegts, .m2ts => "mpegts",
+            .mpeg_ps => "mpeg",
+            .asf => "asf",
+        };
+        return std.mem.indexOf(u8, format, want) != null;
+    }
+
+    /// Muxer arguments, placed right before the output path.
+    pub fn muxer(c: Container) []const []const u8 {
         return switch (c) {
-            .mkv => "mkv",
-            .mp4 => "mp4",
+            .mkv => &.{ "-f", "matroska" },
+            // Index at the front so TVs and players can start streaming without reading to the end.
+            .mp4 => &.{ "-movflags", "+faststart", "-f", "mp4" },
+            .mov => &.{ "-movflags", "+faststart", "-f", "mov" },
+            .mpegts => &.{ "-f", "mpegts" },
+            .m2ts => &.{ "-mpegts_m2ts_mode", "1", "-f", "mpegts" },
+            .mpeg_ps => &.{ "-f", "vob" },
+            .asf => &.{ "-f", "asf" },
         };
     }
 };
@@ -397,7 +422,7 @@ pub fn muxArgs(arena: Allocator, src: []const u8, enc: ?[]const u8, mode: MuxSou
         }
     }
     try v.addAll(&.{ "-map", "0:s?" });
-    // MP4 cannot carry attachments (fonts); MKV keeps them.
+    // Only MKV carries attachments (fonts).
     if (container == .mkv) try v.addAll(&.{ "-map", "0:t?" });
     try v.addAll(&.{ "-map_metadata", "0", "-map_chapters", "0", "-c", "copy" });
 
@@ -413,12 +438,40 @@ pub fn muxArgs(arena: Allocator, src: []const u8, enc: ?[]const u8, mode: MuxSou
         }
     }
     try v.addAll(&.{ "-max_interleave_delta", "0", "-progress", "pipe:3", "-stats_period", "2", "-nostats" });
-    switch (container) {
-        .mkv => try v.addAll(&.{ "-f", "matroska", out }),
-        // Index at the front so TVs and players can start streaming without reading to the end.
-        .mp4 => try v.addAll(&.{ "-movflags", "+faststart", "-f", "mp4", out }),
-    }
+    try v.addAll(container.muxer());
+    try v.add(out);
     return v.list.toOwnedSlice(arena);
+}
+
+pub const HashSide = enum { source, output };
+
+/// Packet-level MD5 of every original stream (video, original audio, subtitles), in a
+/// fixed order, so the source and the result can be compared: only the added tracks may differ.
+pub fn hashArgs(arena: Allocator, path: []const u8, side: HashSide, tracks: []const Track, adds: []const Add, p: Profile) ![]const []const u8 {
+    var v = Argv{ .a = arena };
+    try v.addAll(&.{ "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-i", path, "-map", "0:v?" });
+    for (tracks, 0..) |t, i| {
+        try v.add("-map");
+        switch (side) {
+            .source => try v.addf("0:a:{d}", .{t.index}),
+            // Original track i sits after the added ones when they are placed first.
+            .output => try v.addf("0:a:{d}", .{if (p.place_first) i + adds.len else i}),
+        }
+    }
+    try v.addAll(&.{ "-map", "0:s?", "-c", "copy", "-f", "streamhash", "-hash", "md5", "pipe:1" });
+    return v.list.toOwnedSlice(arena);
+}
+
+/// The hash values of streamhash output, without the stream labels ("0,v,MD5=..." -> "MD5=...").
+pub fn hashValues(arena: Allocator, out: []const u8) ![]const u8 {
+    var r: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        const eq = std.mem.indexOf(u8, line, "MD5=") orelse continue;
+        try r.appendSlice(arena, std.mem.trim(u8, line[eq..], " \r"));
+        try r.append(arena, '\n');
+    }
+    return r.items;
 }
 
 /// Controller side of a remote job: stream-copy the needed source tracks to stdout.
@@ -552,8 +605,11 @@ test "mux args, place last" {
     const mp4 = try muxArgs(a, "in.mp4", null, .encode_from_source, p.tracks, adds, prof, .mp4, "out.mp4");
     try std.testing.expectEqualStrings("mp4", mp4[mp4.len - 2]);
     for (mp4) |x| try std.testing.expect(!std.mem.eql(u8, x, "0:t?"));
-    try std.testing.expectEqual(Container.mp4, Container.fromFormat("mov,mp4,m4a,3gp,3g2,mj2").?);
+    try std.testing.expect(Container.mp4.matches("mov,mp4,m4a,3gp,3g2,mj2"));
+    try std.testing.expect(!Container.mkv.matches("mov,mp4,m4a,3gp,3g2,mj2"));
+    try std.testing.expectEqual(Container.m2ts, Container.fromPath("/m/a.M2TS").?);
     try std.testing.expectEqual(Container.mp4, Container.fromPath("/m/X.MP4").?);
+    try std.testing.expect(Container.fromPath("/m/x.iso") == null);
     try std.testing.expect(Container.fromPath("/m/x.avi") == null);
     const joined = try std.mem.join(a, " ", argv);
     try std.testing.expect(std.mem.indexOf(u8, joined, "-map 0:a:0 -map 0:a:1 -map 0:a:2 -map 0:a:0 -map 0:a:2") != null);

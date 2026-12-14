@@ -4,6 +4,7 @@ const sys = @import("sys.zig");
 const lp = @import("loop.zig");
 const http = @import("http.zig");
 const hclient = @import("hclient.zig");
+const mserver = @import("mserver.zig");
 const ds = @import("ds.zig");
 const ui = @import("ui.zig");
 const arr = @import("arr.zig");
@@ -58,6 +59,11 @@ pub const App = struct {
 
     pub fn instStatus(self: *App, id: i64) ?[]const u8 {
         return self.inst_status.get(id);
+    }
+
+    /// Media server statuses share the map with negative keys.
+    pub fn serverStatus(self: *App, id: i64) ?[]const u8 {
+        return self.inst_status.get(-id);
     }
 
     fn setInstStatus(self: *App, id: i64, comptime f: []const u8, args: anytype) void {
@@ -122,6 +128,7 @@ pub const App = struct {
     fn parseParams(a: A, query: []const u8) ui.Params {
         var p = ui.Params{};
         if (http.findParam(a, query, "i")) |v| p.inst = std.fmt.parseInt(i64, v, 10) catch 0;
+        if (http.findParam(a, query, "server")) |v| p.server = std.fmt.parseInt(i64, v, 10) catch -1;
         if (http.findParam(a, query, "item")) |v| p.item = std.fmt.parseInt(i64, v, 10) catch 0;
         if (http.findParam(a, query, "f")) |f| p.filter = std.meta.stringToEnum(store_mod.Store.MediaFilter, f) orelse .all;
         if (http.findParam(a, query, "q")) |q| p.search = q;
@@ -200,6 +207,23 @@ pub const App = struct {
                 .local_prefix = std.mem.trimEnd(u8, std.mem.trim(u8, r.formOr("local_prefix", ""), " "), "/"),
                 .profile_id = r.formInt("profile_id", 0),
                 .auto = r.formBool("auto"),
+            });
+            self.notify(.settings);
+            return c.redirect("/settings/connections");
+        }
+        if (std.mem.eql(u8, r.path, "/settings/servers/save")) {
+            const kind = r.formOr("kind", "emby");
+            var k: []const u8 = "emby";
+            for (mserver.kinds) |x| if (std.mem.eql(u8, x, kind)) {
+                k = x;
+            };
+            _ = try self.store.saveServer(.{
+                .id = r.formInt("id", 0),
+                .kind = k,
+                .name = std.mem.trim(u8, r.formOr("name", k), " "),
+                .url = std.mem.trimEnd(u8, std.mem.trim(u8, r.formOr("url", ""), " "), "/"),
+                .token = std.mem.trim(u8, r.formOr("token", ""), " "),
+                .path_map = std.mem.trim(u8, r.formOr("path_map", ""), " \r\n"),
             });
             self.notify(.settings);
             return c.redirect("/settings/connections");
@@ -288,6 +312,15 @@ pub const App = struct {
         } else if (is(obj, "instance") and is(verb, "delete")) {
             try self.store.deleteInstance(id);
             self.notify(.settings);
+        } else if (is(obj, "server") and is(verb, "test")) {
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena.deinit();
+            const srv = (try self.store.server(arena.allocator(), id)) orelse return;
+            self.setInstStatus(-id, "Testing...", .{});
+            mserver.testServer(&self.loop, self.gpa, srv, self, onServerDone);
+        } else if (is(obj, "server") and is(verb, "delete")) {
+            try self.store.deleteServer(id);
+            self.notify(.settings);
         } else if (is(obj, "profile") and is(verb, "delete")) {
             if (!try self.store.deleteProfile(id)) log.warn("profile {d} is in use", .{id});
             self.notify(.settings);
@@ -340,14 +373,14 @@ pub const App = struct {
         }
         defer self.store.setMediaEpisode(path, f.season, f.episode, f.ep_label, f.ep_title) catch {};
         const prof = (try self.store.profile(a, inst.profile_id)) orelse return error.NoProfile;
-        // Compatible files are fine in any container; only files needing work must be MKV.
+        // Compatible files are fine in any container; only files needing work must be in one we can remux.
         if (media.hintPlayable(prof, f.codec_hint, f.channels_hint) orelse false) {
             const id = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "ok", "compatible according to the *arr");
             try self.store.db.run("UPDATE media SET audio=?, plan='' WHERE id=?", .{ try std.fmt.allocPrint(a, "{s} {d:.1}", .{ f.codec_hint, f.channels_hint }), id });
             return;
         }
         if (media.Container.fromPath(path) == null) {
-            _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "skipped", "unsupported container: only MKV and MP4 are processed");
+            _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "skipped", "unsupported container (supported: mkv, mp4, m4v, mov, ts, m2ts, mpg, wmv)");
             return;
         }
         _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "probe", "");
@@ -407,7 +440,8 @@ pub const App = struct {
         const adds = try media.plan(a, pr.tracks, prof);
         const audio = try media.describeTracks(a, pr.tracks);
         if (adds.len == 0) return self.store.setMediaProbe(id, "ok", audio, "", "");
-        if (media.Container.fromFormat(pr.format) == null) return self.store.setMediaProbe(id, "skipped", audio, try media.describePlan(a, adds), "unsupported container: only MKV and MP4 are processed");
+        const cont = media.Container.fromPath(m.path) orelse return self.store.setMediaProbe(id, "skipped", audio, try media.describePlan(a, adds), "unsupported container (supported: mkv, mp4, m4v, mov, ts, m2ts, mpg, wmv)");
+        if (!cont.matches(pr.format)) return self.store.setMediaProbe(id, "skipped", audio, try media.describePlan(a, adds), "file content does not match its extension");
         try self.store.setMediaProbe(id, "needs", audio, try media.describePlan(a, adds), "");
         if (inst.auto) {
             try self.store.enqueueJob(id);
@@ -419,6 +453,26 @@ pub const App = struct {
     // ------------------------------------------------------------ *arr API
 
     /// Ask the *arr to re-read the file we just replaced (fire and forget).
+    /// Tell every media server that `path` changed, so it picks up the added track.
+    pub fn notifyServers(self: *App, path: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const list = self.store.servers(arena.allocator()) catch return;
+        for (list) |srv| mserver.rescanFile(&self.loop, self.gpa, srv, path, self, onServerDone);
+    }
+
+    fn onServerDone(ctx: *anyopaque, id: i64, ok: bool, msg: []const u8) void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        if (ok) {
+            if (std.mem.startsWith(u8, msg, "Connected")) return self.setInstStatus(-id, "{s}", .{msg});
+            log.info("media server {d}: rescan requested for {s}", .{ id, msg });
+            self.setInstStatus(-id, "Last rescan request OK: {s}", .{std.fs.path.basename(msg)});
+        } else {
+            log.warn("media server {d}: {s}", .{ id, msg });
+            self.setInstStatus(-id, "Error: {s}", .{msg});
+        }
+    }
+
     pub fn rescan(self: *App, inst: store_mod.Instance, item_id: i64) void {
         if (item_id == 0) return;
         var buf: [128]u8 = undefined;

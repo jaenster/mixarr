@@ -88,15 +88,21 @@ const Req = struct {
     }
 };
 
+/// Request authenticated with Sonarr/Radarr's X-Api-Key header.
 pub fn request(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []const u8, path: []const u8, api_key: []const u8, body: ?[]const u8, timeout_s: i64, ctx: *anyopaque, cb: Callback) void {
-    start(loop, gpa, method, url, path, api_key, body, timeout_s, ctx, cb) catch |e| cb(ctx, 0, @errorName(e));
+    requestAuth(loop, gpa, method, url, path, "X-Api-Key", api_key, body, timeout_s, ctx, cb);
 }
 
-fn start(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []const u8, path: []const u8, api_key: []const u8, body: ?[]const u8, timeout_s: i64, ctx: *anyopaque, cb: Callback) !void {
+/// Request with a custom auth header (X-Emby-Token, X-Plex-Token, ...).
+pub fn requestAuth(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []const u8, path: []const u8, auth_header: []const u8, token: []const u8, body: ?[]const u8, timeout_s: i64, ctx: *anyopaque, cb: Callback) void {
+    start(loop, gpa, method, url, path, auth_header, token, body, timeout_s, ctx, cb) catch |e| cb(ctx, 0, @errorName(e));
+}
+
+fn start(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []const u8, path: []const u8, auth_header: []const u8, token: []const u8, body: ?[]const u8, timeout_s: i64, ctx: *anyopaque, cb: Callback) !void {
     const u = try parseUrl(url);
     const b = body orelse "";
-    const out = try std.fmt.allocPrint(gpa, "{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\nX-Api-Key: {s}\r\nAccept: application/json\r\nConnection: close\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
-        method, u.base, path, u.host, api_key, if (body != null) "Content-Type: application/json\r\n" else "", b.len, b,
+    const out = try std.fmt.allocPrint(gpa, "{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\n{s}: {s}\r\nAccept: application/json\r\nConnection: close\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
+        method, u.base, path, u.host, auth_header, token, if (body != null) "Content-Type: application/json\r\n" else "", b.len, b,
     });
     errdefer gpa.free(out);
     const fd = try sys.connectStart(u.host, u.port);

@@ -3,6 +3,7 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const media = @import("media.zig");
+const mserver = @import("mserver.zig");
 const store_mod = @import("store.zig");
 const sys = @import("sys.zig");
 const App = @import("app.zig").App;
@@ -161,6 +162,7 @@ pub const Params = struct {
     edit: i64 = -1,
     inst: i64 = 0,
     item: i64 = 0,
+    server: i64 = -1,
 };
 
 pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
@@ -430,7 +432,7 @@ fn connections(h: *H, app: *App, q: Params, host: []const u8) !void {
     const profs = try app.store.profiles(a);
     const key = try app.store.secret(a, "api_key");
     h.raw("<div class=\"toolbar\"><h1>Connections</h1>");
-    if (q.edit < 0) h.raw("<a class=\"btn primary\" href=\"/settings/connections?edit=0\">Add Sonarr / Radarr</a>");
+    if (q.edit < 0 and q.server < 0) h.raw("<a class=\"btn primary\" href=\"/settings/connections?edit=0\">Add Sonarr / Radarr</a><a class=\"btn\" href=\"/settings/connections?server=0\">Add media server</a>");
     h.raw("</div>");
     if (profs.len == 0) h.raw("<div class=\"warn\">Create a <a href=\"/settings/profiles\">profile</a> first: it tells Mixarr what your devices can play.</div>");
     if (q.edit >= 0) try connectionForm(h, app, q.edit, profs);
@@ -459,6 +461,44 @@ fn connections(h: *H, app: *App, q: Params, host: []const u8) !void {
         if (app.instStatus(i.id)) |s| h.wrap("<dt>Status</dt><dd>", s, "</dd>");
         h.raw("</dl></section>");
     }
+    try mediaServers(h, app, q);
+}
+
+fn mediaServers(h: *H, app: *App, q: Params) !void {
+    const a = h.a;
+    const list = try app.store.servers(a);
+    h.raw("<h1 class=\"sub\">Media servers</h1><p class=\"hint\">After a file got its new track, Mixarr asks these servers to rescan exactly that file, so the track shows up right away.</p>");
+    if (q.server >= 0) try serverForm(h, app, q.server);
+    if (list.len == 0 and q.server < 0) h.raw("<div class=\"empty\">No Emby, Jellyfin or Plex configured.</div>");
+    for (list) |s| {
+        h.raw("<section class=\"card\"><div class=\"cardhead\"><h2>");
+        h.esc(s.name);
+        h.wrap("</h2><span class=\"pill\">", s.kind, "</span><div class=\"spacer\"></div>");
+        var buf: [64]u8 = undefined;
+        post(h, try std.fmt.bufPrint(&buf, "/act/server/{d}/test", .{s.id}), "Test", "ghost", null);
+        h.f("<a class=\"btn ghost\" href=\"/settings/connections?server={d}\">Edit</a>", .{s.id});
+        post(h, try std.fmt.bufPrint(&buf, "/act/server/{d}/delete", .{s.id}), "Delete", "danger", "Remove this media server?");
+        h.raw("</div><dl>");
+        h.wrap("<dt>URL</dt><dd>", s.url, "</dd>");
+        if (s.path_map.len > 0) h.wrap("<dt>Path mapping</dt><dd><pre class=\"map\">", s.path_map, "</pre></dd>");
+        if (app.serverStatus(s.id)) |st| h.wrap("<dt>Status</dt><dd>", st, "</dd>");
+        h.raw("</dl></section>");
+    }
+}
+
+fn serverForm(h: *H, app: *App, id: i64) !void {
+    const a = h.a;
+    const s: store_mod.Store.Server = if (id > 0) (try app.store.server(a, id)) orelse return else .{ .id = 0, .kind = "emby", .name = "", .url = "http://", .token = "", .path_map = "" };
+    h.f("<section class=\"card\"><h2>{s}</h2><form method=\"post\" action=\"/settings/servers/save\" class=\"form\">", .{if (id > 0) "Edit media server" else "Add media server"});
+    h.f("<input type=\"hidden\" name=\"id\" value=\"{d}\">", .{s.id});
+    h.raw("<label>Type<select name=\"kind\">");
+    for (mserver.kinds) |k| h.f("<option value=\"{s}\"{s}>{s}</option>", .{ k, if (std.mem.eql(u8, k, s.kind)) " selected" else "", k });
+    h.raw("</select></label>");
+    h.wrap("<label>Name<input name=\"name\" required value=\"", s.name, "\" placeholder=\"Emby\"></label>");
+    h.wrap("<label>URL<input name=\"url\" required value=\"", s.url, "\" placeholder=\"http://emby:8096\"></label>");
+    h.wrap("<label>API key / token<input name=\"token\" required value=\"", s.token, "\"><small>Emby/Jellyfin: Dashboard &rsaquo; API Keys. Plex: your X-Plex-Token.</small></label>");
+    h.wrap("<label>Path mapping<textarea name=\"path_map\" rows=\"4\" placeholder=\"/movies=/data/movies&#10;/tv=/data/series\">", s.path_map, "</textarea><small>One <code>path in Mixarr=path on the server</code> per line. Leave empty if both see the same paths.</small></label>");
+    h.raw("<div class=\"formactions\"><button class=\"primary\" type=\"submit\">Save</button><a class=\"btn ghost\" href=\"/settings/connections\">Cancel</a></div></form></section>");
 }
 
 fn connectionForm(h: *H, app: *App, id: i64, profs: []const media.Profile) !void {

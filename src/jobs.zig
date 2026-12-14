@@ -198,6 +198,8 @@ pub const Run = struct {
     src_stat: sys.Stat = undefined,
     tmp_path: []const u8 = "",
     container: media.Container = .mkv,
+    out_probe: media.Probe = undefined,
+    src_hash: []const u8 = "",
     enc_path: []const u8 = "",
     enc_fd: sys.fd_t = -1,
     stdout_buf: std.ArrayList(u8) = .empty,
@@ -243,12 +245,13 @@ pub const Run = struct {
         if (!ok) return self.failf("ffprobe failed: {s}", .{err});
         const a = self.arena.allocator();
         self.probe = media.parseProbe(a, self.stdout_buf.items) catch return self.fail("cannot parse ffprobe output");
-        self.container = media.Container.fromFormat(self.probe.format) orelse return self.finish("skipped", "unsupported container: only MKV and MP4 are processed", "");
+        self.container = media.Container.fromPath(self.media.path) orelse return self.finish("skipped", "unsupported container (supported: mkv, mp4, m4v, mov, ts, m2ts, mpg, wmv)", "");
+        if (!self.container.matches(self.probe.format)) return self.finishf("skipped", "file content ({s}) does not match its extension", .{self.probe.format});
         self.adds = media.plan(a, self.probe.tracks, self.profile) catch return self.fail("out of memory");
         if (self.adds.len == 0) return self.finish("done", "", "already compatible");
 
         const dir = std.fs.path.dirname(self.media.path) orelse ".";
-        self.tmp_path = std.fmt.allocPrint(a, "{s}/.mixarr-{d}.tmp.{s}", .{ dir, self.job_id, self.container.ext() }) catch return self.fail("oom");
+        self.tmp_path = std.fmt.allocPrint(a, "{s}/.mixarr-{d}.tmp{s}", .{ dir, self.job_id, std.fs.path.extension(self.media.path) }) catch return self.fail("oom");
         self.enc_path = std.fmt.allocPrint(a, "{s}/.mixarr-{d}.enc.mka", .{ dir, self.job_id }) catch return self.fail("oom");
         self.phase = .encoding;
         if (self.remote != null) self.startRemote() else self.startLocal();
@@ -358,6 +361,35 @@ pub const Run = struct {
         if (out.kept_streams != want) return self.failf("verification: expected {d} streams, got {d}", .{ want, out.kept_streams });
         const tolerance = @max(2.0, self.probe.duration * 0.005);
         if (@abs(out.duration - self.probe.duration) > tolerance) return self.failf("verification: duration {d:.1}s differs from source {d:.1}s", .{ out.duration, self.probe.duration });
+        self.out_probe = out;
+
+        // Every original stream must be bit-identical: only tracks were added.
+        const argv = media.hashArgs(a, self.media.path, .source, self.probe.tracks, self.adds, self.profile) catch return self.fail("oom");
+        self.stdout_buf = .empty;
+        self.p = self.spawn(argv, .{ .stdout = true }, onSourceHashed) catch return self.fail("cannot run ffmpeg");
+    }
+
+    fn onSourceHashed(ctx: *anyopaque, ok: bool, err: []const u8) void {
+        const self: *Run = @ptrCast(@alignCast(ctx));
+        self.p = null;
+        if (self.finished) return self.maybeFree();
+        if (!ok) return self.failf("hashing the source failed: {s}", .{err});
+        const a = self.arena.allocator();
+        self.src_hash = media.hashValues(a, self.stdout_buf.items) catch return self.fail("oom");
+        const argv = media.hashArgs(a, self.tmp_path, .output, self.probe.tracks, self.adds, self.profile) catch return self.fail("oom");
+        self.stdout_buf = .empty;
+        self.p = self.spawn(argv, .{ .stdout = true }, onOutputHashed) catch return self.fail("cannot run ffmpeg");
+    }
+
+    fn onOutputHashed(ctx: *anyopaque, ok: bool, err: []const u8) void {
+        const self: *Run = @ptrCast(@alignCast(ctx));
+        self.p = null;
+        if (self.finished) return self.maybeFree();
+        if (!ok) return self.failf("hashing the result failed: {s}", .{err});
+        const a = self.arena.allocator();
+        const out_hash = media.hashValues(a, self.stdout_buf.items) catch return self.fail("oom");
+        if (self.src_hash.len == 0 or !std.mem.eql(u8, self.src_hash, out_hash)) return self.fail("verification: original streams are not bit-identical; file left untouched");
+        const out = self.out_probe;
 
         // ---- 4. replace atomically, unless the source changed meanwhile (e.g. an upgrade was imported)
         const now = sys.stat(self.media.path) catch return self.fail("source disappeared during processing");
@@ -367,6 +399,7 @@ pub const Run = struct {
         sys.rename(self.tmp_path, self.media.path) catch return self.fail("rename over the original failed");
         sys.unlink(self.enc_path);
         self.app().rescan(self.inst, self.media.arr_item_id);
+        self.app().notifyServers(self.media.path);
         const audio = media.describeTracks(a, out.tracks) catch "";
         const added = media.describePlan(a, self.adds) catch "";
         self.finish("done", "", added);
@@ -392,6 +425,11 @@ pub const Run = struct {
         self.permille = p;
         self.app().store.jobProgress(self.job_id, p) catch {};
         self.app().notify(.queue);
+    }
+
+    fn finishf(self: *Run, state: []const u8, comptime f: []const u8, args: anytype) void {
+        const msg = std.fmt.allocPrint(self.arena.allocator(), f, args) catch "skipped";
+        self.finish(state, msg, "");
     }
 
     fn failf(self: *Run, comptime f: []const u8, args: anytype) void {

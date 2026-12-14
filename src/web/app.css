@@ -83,3 +83,7 @@ details.season .chev { width: 0; height: 0; border-left: 6px solid var(--muted);
 details.season[open] .chev { transform: rotate(90deg); }
 details.season > table.grid { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; }
 table.episodes td.num, table.episodes th.num { width: 48px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+h1.sub { margin-top: 32px; }
+pre.map { margin: 0; font-size: 12px; white-space: pre-wrap; }
+textarea { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 6px 8px; font: 13px ui-monospace, monospace; }
