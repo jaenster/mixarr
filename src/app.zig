@@ -346,8 +346,8 @@ pub const App = struct {
             try self.store.db.run("UPDATE media SET audio=?, plan='' WHERE id=?", .{ try std.fmt.allocPrint(a, "{s} {d:.1}", .{ f.codec_hint, f.channels_hint }), id });
             return;
         }
-        if (!std.mem.endsWith(u8, path, ".mkv")) {
-            _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "skipped", "not MKV: only MKV files are processed for now");
+        if (media.Container.fromPath(path) == null) {
+            _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "skipped", "unsupported container: only MKV and MP4 are processed");
             return;
         }
         _ = try self.store.upsertMedia(inst.id, f.item_id, item_title, f.title, path, "probe", "");
@@ -407,7 +407,7 @@ pub const App = struct {
         const adds = try media.plan(a, pr.tracks, prof);
         const audio = try media.describeTracks(a, pr.tracks);
         if (adds.len == 0) return self.store.setMediaProbe(id, "ok", audio, "", "");
-        if (std.mem.indexOf(u8, pr.format, "matroska") == null) return self.store.setMediaProbe(id, "skipped", audio, try media.describePlan(a, adds), "not MKV: only MKV files are processed for now");
+        if (media.Container.fromFormat(pr.format) == null) return self.store.setMediaProbe(id, "skipped", audio, try media.describePlan(a, adds), "unsupported container: only MKV and MP4 are processed");
         try self.store.setMediaProbe(id, "needs", audio, try media.describePlan(a, adds), "");
         if (inst.auto) {
             try self.store.enqueueJob(id);

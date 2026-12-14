@@ -197,6 +197,7 @@ pub const Run = struct {
     adds: []media.Add = &.{},
     src_stat: sys.Stat = undefined,
     tmp_path: []const u8 = "",
+    container: media.Container = .mkv,
     enc_path: []const u8 = "",
     enc_fd: sys.fd_t = -1,
     stdout_buf: std.ArrayList(u8) = .empty,
@@ -242,12 +243,12 @@ pub const Run = struct {
         if (!ok) return self.failf("ffprobe failed: {s}", .{err});
         const a = self.arena.allocator();
         self.probe = media.parseProbe(a, self.stdout_buf.items) catch return self.fail("cannot parse ffprobe output");
-        if (std.mem.indexOf(u8, self.probe.format, "matroska") == null) return self.finish("skipped", "only MKV files are processed for now", "");
+        self.container = media.Container.fromFormat(self.probe.format) orelse return self.finish("skipped", "unsupported container: only MKV and MP4 are processed", "");
         self.adds = media.plan(a, self.probe.tracks, self.profile) catch return self.fail("out of memory");
         if (self.adds.len == 0) return self.finish("done", "", "already compatible");
 
         const dir = std.fs.path.dirname(self.media.path) orelse ".";
-        self.tmp_path = std.fmt.allocPrint(a, "{s}/.mixarr-{d}.tmp.mkv", .{ dir, self.job_id }) catch return self.fail("oom");
+        self.tmp_path = std.fmt.allocPrint(a, "{s}/.mixarr-{d}.tmp.{s}", .{ dir, self.job_id, self.container.ext() }) catch return self.fail("oom");
         self.enc_path = std.fmt.allocPrint(a, "{s}/.mixarr-{d}.enc.mka", .{ dir, self.job_id }) catch return self.fail("oom");
         self.phase = .encoding;
         if (self.remote != null) self.startRemote() else self.startLocal();
@@ -257,7 +258,7 @@ pub const Run = struct {
 
     fn startLocal(self: *Run) void {
         const a = self.arena.allocator();
-        const argv = media.muxArgs(a, self.media.path, null, .encode_from_source, self.probe.tracks, self.adds, self.profile, self.tmp_path) catch return self.fail("oom");
+        const argv = media.muxArgs(a, self.media.path, null, .encode_from_source, self.probe.tracks, self.adds, self.profile, self.container, self.tmp_path) catch return self.fail("oom");
         self.p = self.spawn(argv, .{}, onMuxed) catch return self.fail("cannot run ffmpeg");
     }
 
@@ -326,7 +327,7 @@ pub const Run = struct {
         self.phase = .muxing;
         self.setProgress(800);
         const a = self.arena.allocator();
-        const argv = media.muxArgs(a, self.media.path, self.enc_path, .second_input, self.probe.tracks, self.adds, self.profile, self.tmp_path) catch return self.fail("oom");
+        const argv = media.muxArgs(a, self.media.path, self.enc_path, .second_input, self.probe.tracks, self.adds, self.profile, self.container, self.tmp_path) catch return self.fail("oom");
         self.p = self.spawn(argv, .{}, onMuxed) catch return self.fail("cannot run ffmpeg");
         // The worker slot is free again while we mux.
         self.remote = null;

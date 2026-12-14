@@ -134,7 +134,7 @@ fn statusPill(h: *H, s: []const u8) void {
     else if (std.mem.eql(u8, s, "processing"))
         "Processing"
     else if (std.mem.eql(u8, s, "skipped"))
-        "Not MKV"
+        "Unsupported"
     else if (std.mem.eql(u8, s, "error"))
         "Error"
     else
@@ -195,7 +195,7 @@ fn groupPill(h: *H, g: store_mod.Store.Group) void {
     if (g.needs > 0) return h.f("<span class=\"pill needs\">{d} need{s} tracks</span>", .{ g.needs, if (g.needs == 1) "s" else "" });
     if (g.errors > 0) return h.f("<span class=\"pill error\">{d} error{s}</span>", .{ g.errors, if (g.errors == 1) "" else "s" });
     if (g.ok == g.files) return h.raw("<span class=\"pill ok\">OK</span>");
-    if (g.skipped > 0) return h.f("<span class=\"pill skipped\">{d} not MKV</span>", .{g.skipped});
+    if (g.skipped > 0) return h.f("<span class=\"pill skipped\">{d} unsupported</span>", .{g.skipped});
     h.raw("<span class=\"pill\">-</span>");
 }
 
@@ -205,7 +205,7 @@ fn groupsPage(h: *H, app: *App, q: Params, p: Page) !void {
     h.f("<div class=\"toolbar\"><h1>{s}</h1><div class=\"filters\">", .{pageTitle(p)});
     const filters = [_]struct { f: store_mod.Store.MediaFilter, l: []const u8 }{
         .{ .f = .all, .l = "All" },         .{ .f = .needs, .l = "Needs tracks" }, .{ .f = .queued, .l = "In progress" },
-        .{ .f = .ok, .l = "OK" },           .{ .f = .skipped, .l = "Not MKV" },    .{ .f = .@"error", .l = "Errors" },
+        .{ .f = .ok, .l = "OK" },           .{ .f = .skipped, .l = "Unsupported" },    .{ .f = .@"error", .l = "Errors" },
     };
     for (filters) |x| filterLink(h, p, q, x.f, x.l, try app.store.groupCount(a, kind, x.f, q.search));
     h.f("</div><form class=\"search\" method=\"get\" action=\"{s}\">", .{pagePath(p)});

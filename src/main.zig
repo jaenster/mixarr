@@ -100,7 +100,7 @@ fn planCmd(a: std.mem.Allocator, preset_key: []const u8, src: []const u8) !void 
     if (adds.len == 0) return;
 
     out("# local (single pass)\n");
-    try printArgv(a, try media.muxArgs(a, src, null, .encode_from_source, pr.tracks, adds, prof, "out-local.mkv"));
+    try printArgv(a, try media.muxArgs(a, src, null, .encode_from_source, pr.tracks, adds, prof, .mkv, "out-local.mkv"));
 
     var srcs: std.ArrayList(u32) = .empty;
     var specs: std.ArrayList(media.EncodeSpec) = .empty;
@@ -114,7 +114,7 @@ fn planCmd(a: std.mem.Allocator, preset_key: []const u8, src: []const u8) !void 
     out("# remote: extract | encode > enc.mka, then mux\n");
     try printArgv(a, try media.extractArgs(a, src, srcs.items));
     try printArgv(a, try media.encodeArgs(a, specs.items));
-    try printArgv(a, try media.muxArgs(a, src, "enc.mka", .second_input, pr.tracks, adds, prof, "out-remote.mkv"));
+    try printArgv(a, try media.muxArgs(a, src, "enc.mka", .second_input, pr.tracks, adds, prof, .mkv, "out-remote.mkv"));
 }
 
 test {
