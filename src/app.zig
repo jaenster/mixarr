@@ -222,7 +222,7 @@ pub const App = struct {
                 .kind = k,
                 .name = std.mem.trim(u8, r.formOr("name", k), " "),
                 .url = std.mem.trimEnd(u8, std.mem.trim(u8, r.formOr("url", ""), " "), "/"),
-                .token = std.mem.trim(u8, r.formOr("token", ""), " "),
+                .token = std.mem.trim(u8, r.formOr("token", ""), " \r\n\t"),
                 .path_map = std.mem.trim(u8, r.formOr("path_map", ""), " \r\n"),
             });
             self.notify(.settings);
