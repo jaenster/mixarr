@@ -209,7 +209,7 @@ pub const App = struct {
     fn route(self: *App, c: *http.Conn, r: *http.Request) !void {
         const a = r.arena;
         const get = std.mem.eql(u8, r.method, "GET");
-        const host = r.header("host") orelse "localhost";
+        const host = try std.fmt.allocPrint(a, "{s}://{s}", .{ if (login.isHttps(self, r)) "https" else "http", r.header("host") orelse "localhost" });
         if (get) {
             if (std.mem.eql(u8, r.path, "/ping")) return c.respond(200, "text/plain", "ok");
             if (std.mem.eql(u8, r.path, "/static/datastar.js")) return c.respondHeaders(200, "text/javascript", ui.datastar_js, "Cache-Control: public, max-age=31536000, immutable\r\n");

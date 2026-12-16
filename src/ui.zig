@@ -171,7 +171,8 @@ pub const Params = struct {
     msg: []const u8 = "",
 };
 
-pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
+/// origin: scheme://host[:port] the browser used for this page.
+pub fn render(a: A, app: *App, p: Page, q: Params, origin: []const u8) ![]u8 {
     var h = H{ .a = a };
     h.f("<main id=\"main\" class=\"page-{s}\">", .{@tagName(p)});
     switch (p) {
@@ -180,11 +181,11 @@ pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
         .item => try itemPage(&h, app, q),
         .queue => try queue(&h, app),
         .history => try historyPage(&h, app),
-        .workers => try workers(&h, app, host),
-        .connections => try connections(&h, app, q, host),
+        .workers => try workers(&h, app, origin),
+        .connections => try connections(&h, app, q, origin),
         .profiles => try profiles(&h, app, q),
         .general => try general(&h, app),
-        .security => try security(&h, app, q, host),
+        .security => try security(&h, app, q, origin),
     }
     h.raw("</main>");
     return h.buf.items;
@@ -408,7 +409,8 @@ fn historyPage(h: *H, app: *App) !void {
     h.raw("</tbody></table>");
 }
 
-fn hostOnly(host: []const u8) []const u8 {
+fn hostOnly(origin: []const u8) []const u8 {
+    const host = if (std.mem.indexOf(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
     return if (std.mem.lastIndexOfScalar(u8, host, ':')) |i| host[0..i] else host;
 }
 
@@ -465,7 +467,7 @@ fn connections(h: *H, app: *App, q: Params, host: []const u8) !void {
             h.wrap("<code>", i.local_prefix, "</code></dd>");
         }
         h.raw("<dt>Webhook URL</dt><dd><code class=\"copy\">");
-        if (app.webhook_base.len > 0) h.esc(app.webhook_base) else h.wrap("http://", host, "");
+        if (app.webhook_base.len > 0) h.esc(app.webhook_base) else h.esc(host);
         h.f("/hook/{d}?token={s}</code><br><small>In {s}: Settings &rsaquo; Connect &rsaquo; + &rsaquo; Webhook, method POST, triggers <i>On Import</i>, <i>On Upgrade</i>, <i>On Rename</i> and <i>On File Delete</i>.</small></dd>", .{ i.id, key, if (i.isSonarr()) "Sonarr" else "Radarr" });
         if (app.instStatus(i.id)) |s| h.wrap("<dt>Status</dt><dd>", s, "</dd>");
         h.raw("</dl></section>");
@@ -634,7 +636,7 @@ fn security(h: *H, app: *App, q: Params, host: []const u8) !void {
     if (msg.len > 0) h.wrap("<p class=\"warn\">", msg, "</p>");
 
     const public_url = settingOr(app, a, "public_url");
-    const base = if (public_url.len > 0) public_url else try std.fmt.allocPrint(a, "http://{s}", .{host});
+    const base = if (public_url.len > 0) public_url else host;
     const pw_on = !std.mem.eql(u8, settingOr(app, a, "auth_password_login"), "0");
 
     h.raw("<form method=\"post\" action=\"/settings/security/save\">");

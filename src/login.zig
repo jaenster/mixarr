@@ -54,7 +54,7 @@ fn setting(app: *App, a: A, key: []const u8) []const u8 {
     return (app.store.setting(a, key) catch null) orelse "";
 }
 
-fn isHttps(app: *App, r: *const http.Request) bool {
+pub fn isHttps(app: *App, r: *const http.Request) bool {
     if (auth.fromTrustedProxy(r.peer, app.trusted)) {
         if (r.header("x-forwarded-proto")) |p| return std.ascii.eqlIgnoreCase(p, "https");
     }
