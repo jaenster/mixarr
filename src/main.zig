@@ -4,13 +4,17 @@ const sys = @import("sys.zig");
 const media = @import("media.zig");
 const App = @import("app.zig").App;
 const worker = @import("worker.zig");
+const hclient = @import("hclient.zig");
+const auth = @import("auth.zig");
 
 const usage =
     \\mixarr - adds the audio tracks your devices can play
     \\
     \\  mixarr serve     controller + web UI      (MIXARR_DATA=/config, MIXARR_HTTP_PORT=7880, MIXARR_WORKER_PORT=7881,
-    \\                   MIXARR_WEBHOOK_BASE=http://mixarr:7880, MIXARR_WORKER_ADDR=host:port shown in the UI)
+    \\                   MIXARR_WEBHOOK_BASE=http://mixarr:7880, MIXARR_WORKER_ADDR=host:port shown in the UI,
+    \\                   MIXARR_PASSWORD=initial password, MIXARR_TRUSTED_PROXIES=10.42.0.0/16,...)
     \\  mixarr worker    remote encoder           (MIXARR_CONTROLLER=host:7881, MIXARR_TOKEN, MIXARR_SLOTS=1, MIXARR_NAME)
+    \\  mixarr reset-password   enable password login with a new random password (prints it)
     \\  mixarr plan <preset> <file> < ffprobe.json    dry run: print plan and ffmpeg commands
     \\
 ;
@@ -42,7 +46,9 @@ pub fn main(init: std.process.Init) !void {
         // Single-threaded: the general purpose allocator needs no locking.
         const gpa = std.heap.c_allocator;
         const app = try a.create(App);
-        try app.init(gpa, db_path, http_port, worker_port);
+        try app.init(gpa, init.io, db_path, http_port, worker_port);
+        app.trusted = try auth.parseCidrs(a, env(init, "MIXARR_TRUSTED_PROXIES", ""));
+        try @import("login.zig").init(app, a, env(init, "MIXARR_PASSWORD", ""));
         app.webhook_base = std.mem.trimEnd(u8, env(init, "MIXARR_WEBHOOK_BASE", ""), "/");
         app.worker_addr = env(init, "MIXARR_WORKER_ADDR", "");
         std.log.info("mixarr listening on :{d} (web) and :{d} (workers), data in {s}", .{ http_port, worker_port, data });
@@ -64,11 +70,52 @@ pub fn main(init: std.process.Init) !void {
             .token = token,
             .name = env(init, "MIXARR_NAME", env(init, "HOSTNAME", "worker")),
         }, envInt(init, usize, "MIXARR_SLOTS", 1));
+    } else if (std.mem.eql(u8, cmd, "fetch")) {
+        fetchCmd(a, init.io) catch |e| {
+            out(@errorName(e));
+            std.process.exit(1);
+        };
+    } else if (std.mem.eql(u8, cmd, "reset-password")) {
+        const data = env(init, "MIXARR_DATA", "/config");
+        const db_path = try std.fmt.allocPrintSentinel(a, "{s}/mixarr.db", .{data}, 0);
+        var st = try @import("store.zig").Store.open(db_path);
+        const pw = try auth.resetPassword(a, &st, init.io);
+        out(try std.fmt.allocPrint(a, "Password login enabled. User: {s}  Password: {s}\n", .{ (try st.setting(a, "auth_user")) orelse "admin", pw }));
     } else if (std.mem.eql(u8, cmd, "plan") and args.len >= 4) {
         try planCmd(a, args[2], args[3]);
     } else {
         out(usage);
     }
+}
+
+fn readStdin(a: std.mem.Allocator) ![]u8 {
+    var data: std.ArrayList(u8) = .empty;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = try sys.read(0, &buf);
+        if (n == 0) break;
+        try data.appendSlice(a, buf[0..n]);
+    }
+    return data.items;
+}
+
+/// `mixarr fetch < spec`: one https request (see hclient.writeSpec); prints the status line and the body.
+fn fetchCmd(a: std.mem.Allocator, io: std.Io) !void {
+    const spec = try hclient.parseSpec(a, try readStdin(a));
+    var client: std.http.Client = .{ .allocator = a, .io = io };
+    var body: std.Io.Writer.Allocating = .init(a);
+    const method = std.meta.stringToEnum(std.http.Method, spec.method) orelse return error.BadMethod;
+    const res = try client.fetch(.{
+        .location = .{ .url = spec.url },
+        .method = method,
+        .payload = spec.body,
+        .extra_headers = spec.headers,
+        .response_writer = &body.writer,
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+    });
+    out(try std.fmt.allocPrint(a, "{d}\n", .{@intFromEnum(res.status)}));
+    out(body.written());
 }
 
 fn printArgv(a: std.mem.Allocator, argv: []const []const u8) !void {
@@ -87,14 +134,7 @@ fn printArgv(a: std.mem.Allocator, argv: []const []const u8) !void {
 
 /// `mixarr plan <preset> <src> < probe.json`: print plan and the ffmpeg commands (dry run).
 fn planCmd(a: std.mem.Allocator, preset_key: []const u8, src: []const u8) !void {
-    var json: std.ArrayList(u8) = .empty;
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = try sys.read(0, &buf);
-        if (n == 0) break;
-        try json.appendSlice(a, buf[0..n]);
-    }
-    const pr = try media.parseProbe(a, json.items);
+    const pr = try media.parseProbe(a, try readStdin(a));
     const prof = (media.findPreset(preset_key) orelse return error.UnknownPreset).profile;
     const adds = try media.plan(a, pr.tracks, prof);
     out(try std.fmt.allocPrint(a, "# tracks: {s}\n# plan:   {s}\n", .{ try media.describeTracks(a, pr.tracks), try media.describePlan(a, adds) }));
@@ -130,6 +170,8 @@ test {
     std.testing.refAllDecls(@import("arr.zig"));
     std.testing.refAllDecls(@import("hclient.zig"));
     std.testing.refAllDecls(@import("mserver.zig"));
+    std.testing.refAllDecls(@import("auth.zig"));
+    std.testing.refAllDecls(@import("login.zig"));
     std.testing.refAllDecls(@import("proto.zig"));
     std.testing.refAllDecls(@import("peer.zig"));
     std.testing.refAllDecls(@import("loop.zig").Loop);

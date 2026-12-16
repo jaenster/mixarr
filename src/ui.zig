@@ -52,7 +52,7 @@ pub const H = struct {
     }
 };
 
-pub const Page = enum { movies, series, item, queue, history, workers, connections, profiles, general };
+pub const Page = enum { movies, series, item, queue, history, workers, connections, profiles, general, security };
 
 pub fn pageTitle(p: Page) []const u8 {
     return switch (p) {
@@ -65,6 +65,7 @@ pub fn pageTitle(p: Page) []const u8 {
         .connections => "Connections",
         .profiles => "Profiles",
         .general => "General",
+        .security => "Security",
     };
 }
 
@@ -79,16 +80,18 @@ pub fn pagePath(p: Page) []const u8 {
         .connections => "/settings/connections",
         .profiles => "/settings/profiles",
         .general => "/settings/general",
+        .security => "/settings/security",
     };
 }
 
 /// Full HTML document around a rendered <main>.
-pub fn document(a: A, app: *App, p: Page, query: []const u8, main_html: []const u8) ![]u8 {
+pub fn document(a: A, app: *App, p: Page, query: []const u8, main_html: []const u8, user: []const u8) ![]u8 {
     var h = H{ .a = a };
     h.raw("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     h.f("<title>{s} - Mixarr</title>", .{pageTitle(p)});
     h.f("<link rel=\"stylesheet\" href=\"/static/app.css?v={x}\"><script type=\"module\" src=\"/static/datastar.js?v={x}\"></script></head><body>", .{ css_ver, js_ver });
-    h.raw("<header class=\"top\"><a class=\"logo\" href=\"/movies\">Mixarr</a><span class=\"tag\">adds the audio tracks your devices can play</span></header>");
+    h.raw("<header class=\"top\"><a class=\"logo\" href=\"/movies\">Mixarr</a><span class=\"tag\">adds the audio tracks your devices can play</span>");
+    h.wrap("<form class=\"who\" method=\"post\" action=\"/logout\"><span>", user, "</span><button type=\"submit\">Sign out</button></form></header>");
     h.raw("<nav class=\"side\">");
     const c = app.store.counts() catch store_mod.Store.Counts{};
     navItem(&h, if (p == .item) .movies else p, .movies, "Movies", c.needs_movies);
@@ -101,6 +104,7 @@ pub fn document(a: A, app: *App, p: Page, query: []const u8, main_html: []const 
     navItem(&h, p, .connections, "Connections", 0);
     navItem(&h, p, .profiles, "Profiles", 0);
     navItem(&h, p, .general, "General", 0);
+    navItem(&h, p, .security, "Security", 0);
     h.raw("</nav>");
     // The live stream: re-renders #main on server-side changes. Closed by Datastar while the tab is hidden.
     h.f("<div id=\"live\" data-init=\"@get('/stream{s}?{s}')\"></div>", .{ pagePath(p), query });
@@ -164,6 +168,7 @@ pub const Params = struct {
     inst: i64 = 0,
     item: i64 = 0,
     server: i64 = -1,
+    msg: []const u8 = "",
 };
 
 pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
@@ -179,6 +184,7 @@ pub fn render(a: A, app: *App, p: Page, q: Params, host: []const u8) ![]u8 {
         .connections => try connections(&h, app, q, host),
         .profiles => try profiles(&h, app, q),
         .general => try general(&h, app),
+        .security => try security(&h, app, q, host),
     }
     h.raw("</main>");
     return h.buf.items;
@@ -589,4 +595,81 @@ fn general(h: *H, app: *App) !void {
     h.wrap("<dt>Webhook token</dt><dd><code>", try app.store.secret(a, "api_key"), "</code></dd>");
     h.wrap("<dt>Worker token</dt><dd><code>", try app.store.secret(a, "worker_token"), "</code></dd>");
     h.raw("</dl></section>");
+}
+
+// ---------------------------------------------------------------- authentication
+
+fn settingOr(app: *App, a: A, key: []const u8) []const u8 {
+    return (app.store.setting(a, key) catch null) orelse "";
+}
+
+/// Standalone sign-in page (no navigation, no live stream).
+pub fn loginPage(a: A, err: []const u8, next: []const u8, password: bool, user: []const u8, oidc_name: []const u8) ![]u8 {
+    var h = H{ .a = a };
+    h.raw("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    h.f("<title>Sign in - Mixarr</title><link rel=\"stylesheet\" href=\"/static/app.css?v={x}\"></head><body class=\"login\">", .{css_ver});
+    h.raw("<main class=\"login\"><section class=\"card\"><h1>Mixarr</h1>");
+    if (err.len > 0) h.wrap("<p class=\"err\">", err, "</p>");
+    if (oidc_name.len > 0) {
+        h.raw("<a class=\"btn primary sso\" href=\"/auth/oidc?next=");
+        h.esc(try @import("auth.zig").urlEncode(a, next));
+        h.wrap("\">Sign in with ", oidc_name, "</a>");
+    }
+    if (password) {
+        if (oidc_name.len > 0) h.raw("<p class=\"or\">or</p>");
+        h.raw("<form method=\"post\" action=\"/login\" class=\"form\">");
+        h.wrap("<input type=\"hidden\" name=\"next\" value=\"", next, "\">");
+        h.wrap("<label>User<input name=\"user\" autocomplete=\"username\" required value=\"", user, "\"></label>");
+        h.raw("<label>Password<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required autofocus></label>");
+        h.raw("<div class=\"formactions\"><button class=\"primary\" type=\"submit\">Sign in</button></div></form>");
+    }
+    h.raw("</section></main></body></html>");
+    return h.buf.items;
+}
+
+fn security(h: *H, app: *App, q: Params, host: []const u8) !void {
+    const a = h.a;
+    h.raw("<div class=\"toolbar\"><h1>Security</h1></div>");
+    const msg: []const u8 = if (std.mem.eql(u8, q.msg, "saved")) "Saved." else if (std.mem.eql(u8, q.msg, "pwchanged")) "Password changed. Other password sessions were signed out." else if (std.mem.eql(u8, q.msg, "pwshort")) "Not changed: the password must be at least 8 characters." else if (std.mem.eql(u8, q.msg, "pwmismatch")) "Not changed: the passwords do not match." else if (std.mem.eql(u8, q.msg, "pwstays")) "Password login stays on until single sign-on is set up." else "";
+    if (msg.len > 0) h.wrap("<p class=\"warn\">", msg, "</p>");
+
+    const public_url = settingOr(app, a, "public_url");
+    const base = if (public_url.len > 0) public_url else try std.fmt.allocPrint(a, "http://{s}", .{host});
+    const pw_on = !std.mem.eql(u8, settingOr(app, a, "auth_password_login"), "0");
+
+    h.raw("<form method=\"post\" action=\"/settings/security/save\">");
+    h.raw("<section class=\"card form\"><h2>Password</h2>");
+    h.wrap("<label>User<input name=\"auth_user\" autocomplete=\"username\" value=\"", settingOr(app, a, "auth_user"), "\"></label>");
+    h.raw("<label>New password<input type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"8\"><small>Leave empty to keep the current password. Forgot it? Run <code>mixarr reset-password</code> in the container.</small></label>");
+    h.raw("<label>Repeat new password<input type=\"password\" name=\"password2\" autocomplete=\"new-password\"></label>");
+    h.f("<label class=\"check\"><input type=\"checkbox\" name=\"password_login\" value=\"1\"{s}> Allow password login<small>Can only be turned off once single sign-on is set up.</small></label>", .{if (pw_on) " checked" else ""});
+    h.raw("</section>");
+
+    h.raw("<section class=\"card form\"><h2>Single sign-on (OpenID Connect)</h2>");
+    h.raw("<p>Works with Authentik, Authelia, Keycloak, Pocket ID, Zitadel and other OpenID Connect providers. Create a confidential OAuth2/OpenID client there with this redirect URI:</p>");
+    h.wrap("<p><code>", base, "/auth/callback</code></p>");
+    h.wrap("<label>Public URL<input name=\"public_url\" placeholder=\"https://mixarr.example.com\" value=\"", public_url, "\"><small>The address you open Mixarr at. Needed when it runs behind a reverse proxy; otherwise taken from the request.</small></label>");
+    h.wrap("<label>Issuer URL<input name=\"oidc_issuer\" placeholder=\"https://auth.example.com/application/o/mixarr/\" value=\"", settingOr(app, a, "oidc_issuer"), "\"><small>For Authentik: the OpenID Configuration Issuer shown on the provider.</small></label>");
+    h.wrap("<label>Client ID<input name=\"oidc_client_id\" value=\"", settingOr(app, a, "oidc_client_id"), "\"></label>");
+    const has_secret = settingOr(app, a, "oidc_client_secret").len > 0;
+    h.f("<label>Client secret<input type=\"password\" name=\"oidc_client_secret\" autocomplete=\"off\" placeholder=\"{s}\"></label>", .{if (has_secret) "stored, leave empty to keep" else ""});
+    if (has_secret) h.raw("<label class=\"check\"><input type=\"checkbox\" name=\"oidc_clear_secret\" value=\"1\"> Remove the stored secret (public client)</label>");
+    h.wrap("<label>Button label<input name=\"oidc_name\" placeholder=\"Authentik\" value=\"", settingOr(app, a, "oidc_name"), "\"></label>");
+    h.raw("<label>Allowed users and groups<textarea name=\"oidc_allowed\" rows=\"3\" placeholder=\"one user name, email or group per line\">");
+    h.esc(settingOr(app, a, "oidc_allowed"));
+    h.raw("</textarea><small>Empty: everyone the provider lets through. In Authentik you can also restrict the application with policy bindings.</small></label>");
+    h.raw("</section>");
+
+    h.raw("<section class=\"card form\"><h2>Reverse proxy authentication</h2>");
+    h.raw("<p>For forward auth (Authentik proxy outpost, Authelia, oauth2-proxy): Mixarr believes a user header only from the proxies listed in <code>MIXARR_TRUSTED_PROXIES</code>.</p>");
+    h.raw("<dl><dt>Trusted proxies</dt><dd>");
+    if (app.trusted.len == 0) h.raw("none (MIXARR_TRUSTED_PROXIES is not set)") else for (app.trusted, 0..) |c, i| {
+        var ip: [4]u8 = undefined;
+        std.mem.writeInt(u32, &ip, c.addr, .big);
+        h.f("{s}<code>{d}.{d}.{d}.{d}/{d}</code>", .{ if (i > 0) ", " else "", ip[0], ip[1], ip[2], ip[3], @popCount(c.mask) });
+    }
+    h.raw("</dd></dl>");
+    h.wrap("<label>User header<input name=\"proxy_header\" placeholder=\"X-authentik-username\" value=\"", settingOr(app, a, "proxy_header"), "\"><small>Empty turns this off. Requests from other addresses still need to sign in.</small></label>");
+    h.raw("</section>");
+    h.raw("<div class=\"formactions\"><button class=\"primary\" type=\"submit\">Save</button></div></form>");
 }

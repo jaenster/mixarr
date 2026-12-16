@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
-//! Tiny async HTTP/1.1 client (plain http, for *arr APIs on the LAN). One request per connection.
+//! Tiny async HTTP/1.1 client. One request per connection. Plain http is handled on the loop;
+//! https runs in a short-lived `mixarr fetch` child (std.http.Client with system CAs).
 const std = @import("std");
 const sys = @import("sys.zig");
 const lp = @import("loop.zig");
+const proc = @import("proc.zig");
 
 /// status 0 means a network-level failure; `body` then holds the reason.
 pub const Callback = *const fn (ctx: *anyopaque, status: u16, body: []const u8) void;
@@ -96,14 +98,36 @@ pub fn request(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: 
 
 /// Request with a custom auth header (X-Emby-Token, X-Plex-Token, ...).
 pub fn requestAuth(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []const u8, path: []const u8, auth_header: []const u8, token: []const u8, body: ?[]const u8, timeout_s: i64, ctx: *anyopaque, cb: Callback) void {
-    start(loop, gpa, method, url, path, auth_header, token, body, timeout_s, ctx, cb) catch |e| cb(ctx, 0, @errorName(e));
+    const full = std.fmt.allocPrint(gpa, "{s}{s}", .{ std.mem.trimEnd(u8, url, "/"), path }) catch return cb(ctx, 0, "out of memory");
+    defer gpa.free(full);
+    fetch(loop, gpa, .{ .method = method, .url = full, .headers = &.{.{ auth_header, token }}, .body = body }, timeout_s, ctx, cb);
 }
 
-fn start(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []const u8, path: []const u8, auth_header: []const u8, token: []const u8, body: ?[]const u8, timeout_s: i64, ctx: *anyopaque, cb: Callback) !void {
-    const u = try parseUrl(url);
-    const b = body orelse "";
-    const out = try std.fmt.allocPrint(gpa, "{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\n{s}: {s}\r\nAccept: application/json\r\nConnection: close\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
-        method, u.base, path, u.host, auth_header, token, if (body != null) "Content-Type: application/json\r\n" else "", b.len, b,
+pub const Fetch = struct {
+    method: []const u8 = "GET",
+    /// Full URL including the path and query.
+    url: []const u8,
+    headers: []const [2][]const u8 = &.{},
+    body: ?[]const u8 = null,
+    content_type: []const u8 = "application/json",
+};
+
+pub fn fetch(loop: *lp.Loop, gpa: std.mem.Allocator, f: Fetch, timeout_s: i64, ctx: *anyopaque, cb: Callback) void {
+    const r = if (std.mem.startsWith(u8, f.url, "https://")) startTls(loop, gpa, f, timeout_s, ctx, cb) else start(loop, gpa, f, timeout_s, ctx, cb);
+    r catch |e| cb(ctx, 0, @errorName(e));
+}
+
+fn start(loop: *lp.Loop, gpa: std.mem.Allocator, f: Fetch, timeout_s: i64, ctx: *anyopaque, cb: Callback) !void {
+    const u = try parseUrl(f.url);
+    const b = f.body orelse "";
+    var hdrs: std.ArrayList(u8) = .empty;
+    defer hdrs.deinit(gpa);
+    for (f.headers) |h| try hdrs.print(gpa, "{s}: {s}\r\n", .{ h[0], h[1] });
+    if (f.body != null) try hdrs.print(gpa, "Content-Type: {s}\r\n", .{f.content_type});
+    var port_buf: [8]u8 = undefined;
+    const port = if (u.port == 80) "" else try std.fmt.bufPrint(&port_buf, ":{d}", .{u.port});
+    const out = try std.fmt.allocPrint(gpa, "{s} {s} HTTP/1.1\r\nHost: {s}{s}\r\nAccept: application/json\r\nConnection: close\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
+        f.method, if (u.base.len == 0) "/" else u.base, u.host, port, hdrs.items, b.len, b,
     });
     errdefer gpa.free(out);
     const fd = try sys.connectStart(u.host, u.port);
@@ -114,6 +138,99 @@ fn start(loop: *lp.Loop, gpa: std.mem.Allocator, method: []const u8, url: []cons
     r.* = .{ .loop = loop, .gpa = gpa, .w = .{ .fd = fd, .cb = Req.onSock }, .timer = .{ .fd = tfd, .cb = Req.onTimer }, .out = out, .ctx = ctx, .cb = cb };
     try loop.add(&r.w, lp.OUT | lp.IN | lp.RDHUP);
     try loop.add(&r.timer, lp.IN);
+}
+
+/// An https request carried out by a `mixarr fetch` child process.
+const TlsReq = struct {
+    loop: *lp.Loop,
+    gpa: std.mem.Allocator,
+    p: *proc.Proc = undefined,
+    timer: lp.Watch,
+    out: std.ArrayList(u8) = .empty,
+    ctx: *anyopaque,
+    cb: Callback,
+    timed_out: bool = false,
+
+    fn onStdout(ctx: *anyopaque, data: []const u8) void {
+        const r: *TlsReq = @ptrCast(@alignCast(ctx));
+        if (r.out.items.len + data.len > 64 * 1024 * 1024) return r.p.kill();
+        r.out.appendSlice(r.gpa, data) catch r.p.kill();
+    }
+
+    fn onTimer(w: *lp.Watch, _: u32) void {
+        const r: *TlsReq = @fieldParentPtr("timer", w);
+        r.timed_out = true;
+        r.loop.remove(&r.timer);
+        r.p.kill();
+    }
+
+    fn onExit(ctx: *anyopaque, ok: bool, err: []const u8) void {
+        const r: *TlsReq = @ptrCast(@alignCast(ctx));
+        if (!r.timed_out) r.loop.remove(&r.timer);
+        sys.close(r.timer.fd);
+        if (r.timed_out) {
+            r.cb(r.ctx, 0, "timed out");
+        } else if (!ok) {
+            r.cb(r.ctx, 0, std.mem.trim(u8, err, " \r\n"));
+        } else {
+            const nl = std.mem.indexOfScalar(u8, r.out.items, '\n') orelse r.out.items.len;
+            const status = std.fmt.parseInt(u16, r.out.items[0..nl], 10) catch 0;
+            r.cb(r.ctx, status, if (status == 0) "bad response from fetch" else r.out.items[@min(nl + 1, r.out.items.len)..]);
+        }
+        r.out.deinit(r.gpa);
+        r.gpa.destroy(r);
+    }
+};
+
+fn startTls(loop: *lp.Loop, gpa: std.mem.Allocator, f: Fetch, timeout_s: i64, ctx: *anyopaque, cb: Callback) !void {
+    var spec: std.ArrayList(u8) = .empty;
+    defer spec.deinit(gpa);
+    try writeSpec(gpa, &spec, f);
+    const tfd = try sys.timerOnce(timeout_s);
+    errdefer sys.close(tfd);
+    const r = try gpa.create(TlsReq);
+    errdefer gpa.destroy(r);
+    r.* = .{ .loop = loop, .gpa = gpa, .timer = .{ .fd = tfd, .cb = TlsReq.onTimer }, .ctx = ctx, .cb = cb };
+    r.p = try proc.Proc.spawn(loop, gpa, &.{ "/proc/self/exe", "fetch" }, .{ .stdin = true, .stdout = true, .background = false }, .{
+        .ctx = r,
+        .on_stdout = TlsReq.onStdout,
+        .on_exit = TlsReq.onExit,
+    });
+    try loop.add(&r.timer, lp.IN);
+    r.p.writeStdin(spec.items);
+    r.p.closeStdin();
+}
+
+/// Request spec for the fetch child: method, url, "Name: value" headers, a blank line, then the body.
+pub fn writeSpec(gpa: std.mem.Allocator, out: *std.ArrayList(u8), f: Fetch) !void {
+    try out.print(gpa, "{s}\n{s}\n", .{ f.method, f.url });
+    for (f.headers) |h| try out.print(gpa, "{s}: {s}\n", .{ h[0], h[1] });
+    if (f.body != null) try out.print(gpa, "Content-Type: {s}\n", .{f.content_type});
+    try out.appendSlice(gpa, "\n");
+    if (f.body) |b| try out.appendSlice(gpa, b);
+}
+
+pub const Spec = struct { method: []const u8, url: []const u8, headers: []std.http.Header, body: ?[]const u8 };
+
+pub fn parseSpec(a: std.mem.Allocator, raw: []const u8) !Spec {
+    var rest = raw;
+    const method = try takeLine(&rest);
+    const url = try takeLine(&rest);
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    while (true) {
+        const l = try takeLine(&rest);
+        if (l.len == 0) break;
+        const c = std.mem.indexOfScalar(u8, l, ':') orelse return error.BadSpec;
+        try headers.append(a, .{ .name = l[0..c], .value = std.mem.trim(u8, l[c + 1 ..], " ") });
+    }
+    return .{ .method = method, .url = url, .headers = headers.items, .body = if (rest.len > 0) rest else null };
+}
+
+fn takeLine(rest: *[]const u8) ![]const u8 {
+    const nl = std.mem.indexOfScalar(u8, rest.*, '\n') orelse return error.BadSpec;
+    const l = rest.*[0..nl];
+    rest.* = rest.*[nl + 1 ..];
+    return l;
 }
 
 const Response = struct { status: u16, body: []u8 };
@@ -157,6 +274,21 @@ pub fn parseResponse(gpa: std.mem.Allocator, raw: []const u8) !Response {
         rest = rest[@min(size + 2, rest.len)..];
     }
     return .{ .status = status, .body = try out.toOwnedSlice(gpa) };
+}
+
+test "fetch spec roundtrip" {
+    const gpa = std.testing.allocator;
+    var spec: std.ArrayList(u8) = .empty;
+    defer spec.deinit(gpa);
+    try writeSpec(gpa, &spec, .{ .method = "POST", .url = "https://idp/token", .headers = &.{.{ "Authorization", "Basic eA==" }}, .body = "a=1\nb", .content_type = "application/x-www-form-urlencoded" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const p = try parseSpec(arena.allocator(), spec.items);
+    try std.testing.expectEqualStrings("POST", p.method);
+    try std.testing.expectEqualStrings("https://idp/token", p.url);
+    try std.testing.expectEqual(@as(usize, 2), p.headers.len);
+    try std.testing.expectEqualStrings("Basic eA==", p.headers[0].value);
+    try std.testing.expectEqualStrings("a=1\nb", p.body.?);
 }
 
 test "parse url and response" {

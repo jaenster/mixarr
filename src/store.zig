@@ -99,6 +99,12 @@ pub const Store = struct {
             \\  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL,
             \\  token TEXT NOT NULL, path_map TEXT NOT NULL DEFAULT '')
         );
+        try s.db.exec(
+            \\CREATE TABLE IF NOT EXISTS sessions(
+            \\  token_hash TEXT PRIMARY KEY, user TEXT NOT NULL, method TEXT NOT NULL,
+            \\  created INTEGER NOT NULL, expires INTEGER NOT NULL)
+        );
+        try s.db.run("DELETE FROM sessions WHERE expires < ?", .{sys.nowSec()});
         // Work interrupted by a restart is picked up again.
         try s.db.run("UPDATE jobs SET state='queued', worker='', progress=0 WHERE state='running'", .{});
         try s.db.run("UPDATE media SET status='probe' WHERE status='probing'", .{});
@@ -132,6 +138,34 @@ pub const Store = struct {
     pub fn settingInt(self: *Store, a: A, key: []const u8, default: i64) !i64 {
         const v = (try self.setting(a, key)) orelse return default;
         return std.fmt.parseInt(i64, v, 10) catch default;
+    }
+
+    // ------------------------------------------------------------ sessions
+
+    pub fn createSession(self: *Store, token_hash: []const u8, user: []const u8, method: []const u8, ttl: i64) !void {
+        const now = sys.nowSec();
+        try self.db.run("INSERT INTO sessions(token_hash,user,method,created,expires) VALUES(?,?,?,?,?)", .{ token_hash, user, method, now, now + ttl });
+    }
+
+    /// The session's user, extending the session when less than half its lifetime is left.
+    pub fn sessionUser(self: *Store, a: A, token_hash: []const u8, ttl: i64) !?[]const u8 {
+        const now = sys.nowSec();
+        var st = try self.db.prepare("SELECT user, expires FROM sessions WHERE token_hash=?", .{token_hash});
+        defer st.deinit();
+        if (!try st.step()) return null;
+        const exp = st.int(1);
+        if (exp < now) return null;
+        const user = try a.dupe(u8, st.text(0));
+        if (exp - now < @divTrunc(ttl, 2)) try self.db.run("UPDATE sessions SET expires=? WHERE token_hash=?", .{ now + ttl, token_hash });
+        return user;
+    }
+
+    pub fn deleteSession(self: *Store, token_hash: []const u8) !void {
+        try self.db.run("DELETE FROM sessions WHERE token_hash=?", .{token_hash});
+    }
+
+    pub fn deleteSessions(self: *Store, method: []const u8) !void {
+        try self.db.run("DELETE FROM sessions WHERE method=?", .{method});
     }
 
     // ------------------------------------------------------------ profiles

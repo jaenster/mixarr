@@ -13,6 +13,8 @@ const media = @import("media.zig");
 const proc = @import("proc.zig");
 const store_mod = @import("store.zig");
 const jobs = @import("jobs.zig");
+const auth = @import("auth.zig");
+const login = @import("login.zig");
 
 const log = std.log.scoped(.app);
 const A = std.mem.Allocator;
@@ -44,9 +46,25 @@ pub const App = struct {
     probing: u32 = 0,
     /// Last test/backfill message per instance (in memory only).
     inst_status: std.AutoHashMapUnmanaged(i64, []u8) = .empty,
+    /// For password hashing.
+    io: std.Io,
+    /// Proxies whose X-Forwarded-* and user headers are believed (MIXARR_TRUSTED_PROXIES).
+    trusted: []const auth.Cidr = &.{},
+    /// OpenID Connect discovery document, fetched on first use.
+    provider: ?auth.Provider = null,
+    provider_arena: std.heap.ArenaAllocator,
+    logins: std.ArrayList(login.Pending) = .empty,
+    fails: std.AutoHashMapUnmanaged(u32, login.Fail) = .empty,
 
-    pub fn init(self: *App, gpa: A, db_path: [:0]const u8, http_port: u16, worker_port: u16) !void {
-        self.* = .{ .gpa = gpa, .loop = try lp.Loop.init(gpa), .store = try store_mod.Store.open(db_path), .worker_port = worker_port };
+    pub fn init(self: *App, gpa: A, io: std.Io, db_path: [:0]const u8, http_port: u16, worker_port: u16) !void {
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .loop = try lp.Loop.init(gpa),
+            .store = try store_mod.Store.open(db_path),
+            .worker_port = worker_port,
+            .provider_arena = std.heap.ArenaAllocator.init(gpa),
+        };
         try self.server.init(&self.loop, gpa, http_port, .{ .ctx = self, .handle = handle, .on_stream_close = onStreamClose });
         try self.runner.init(self, worker_port);
         try self.loop.onAfterBatch(self, pushUpdates);
@@ -81,6 +99,8 @@ pub const App = struct {
             .queue, .history => &.{ .queue, .library },
             .workers => &.{ .workers, .queue },
             .connections, .profiles, .general => &.{.settings},
+            // No live updates: they would reset half-typed passwords.
+            .security => &.{},
         };
     }
 
@@ -135,6 +155,7 @@ pub const App = struct {
         if (http.findParam(a, query, "q")) |q| p.search = q;
         if (http.findParam(a, query, "p")) |v| p.page = std.fmt.parseInt(i64, v, 10) catch 0;
         if (http.findParam(a, query, "edit")) |v| p.edit = std.fmt.parseInt(i64, v, 10) catch -1;
+        if (http.findParam(a, query, "msg")) |v| p.msg = v;
         return p;
     }
 
@@ -170,12 +191,21 @@ pub const App = struct {
         const get = std.mem.eql(u8, r.method, "GET");
         const host = r.header("host") orelse "localhost";
         if (get) {
-            if (std.mem.eql(u8, r.path, "/") or std.mem.eql(u8, r.path, "/library")) return c.redirect("/movies");
+            if (std.mem.eql(u8, r.path, "/ping")) return c.respond(200, "text/plain", "ok");
             if (std.mem.eql(u8, r.path, "/static/datastar.js")) return c.respondHeaders(200, "text/javascript", ui.datastar_js, "Cache-Control: public, max-age=31536000, immutable\r\n");
             if (std.mem.eql(u8, r.path, "/static/app.css")) return c.respondHeaders(200, "text/css", ui.css, "Cache-Control: public, max-age=31536000, immutable\r\n");
+        } else if (std.mem.eql(u8, r.method, "POST") and std.mem.startsWith(u8, r.path, "/hook/")) {
+            // Webhooks carry their own token.
+            return self.webhook(c, r);
+        }
+        if (try login.route(self, c, r)) return;
+        const user = (try login.user(self, r)) orelse return login.deny(c, r);
+
+        if (get) {
+            if (std.mem.eql(u8, r.path, "/") or std.mem.eql(u8, r.path, "/library")) return c.redirect("/movies");
             if (pageFor(r.path)) |p| {
                 const main = try ui.render(a, self, p, parseParams(a, r.query), host);
-                return c.respond(200, "text/html; charset=utf-8", try ui.document(a, self, p, r.query, main));
+                return c.respondHeaders(200, "text/html; charset=utf-8", try ui.document(a, self, p, r.query, main, user), "Cache-Control: no-store\r\n");
             }
             if (std.mem.startsWith(u8, r.path, "/stream/")) {
                 const p = pageFor(r.path["/stream".len..]) orelse return c.respond(404, "text/plain", "no such page");
@@ -190,8 +220,10 @@ pub const App = struct {
             return c.respond(404, "text/plain", "not found");
         }
         if (!std.mem.eql(u8, r.method, "POST")) return c.respond(405, "text/plain", "method not allowed");
+        if (!login.sameOrigin(r)) return c.respond(403, "text/plain", "cross-site request refused");
 
-        if (std.mem.startsWith(u8, r.path, "/hook/")) return self.webhook(c, r);
+        if (std.mem.eql(u8, r.path, "/logout")) return login.logout(self, c, r);
+        if (std.mem.eql(u8, r.path, "/settings/security/save")) return login.saveSettings(self, c, r);
         if (std.mem.startsWith(u8, r.path, "/act/")) {
             try self.action(r.path["/act/".len..]);
             return c.respond(204, "text/plain", "");

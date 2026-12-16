@@ -87,3 +87,13 @@ table.episodes td.num, table.episodes th.num { width: 48px; text-align: right; c
 h1.sub { margin-top: 32px; }
 pre.map { margin: 0; font-size: 12px; white-space: pre-wrap; }
 textarea { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 6px 8px; font: 13px ui-monospace, monospace; }
+
+.form > h2, .form > p, .form > dl { grid-column: 1 / -1; margin: 0; }
+header.top form.who { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+body.login { display: block; }
+main.login { max-width: 380px; margin: 12vh auto; padding: 0 16px; }
+main.login h1 { color: var(--accent); margin: 0 0 14px; }
+main.login .form { grid-template-columns: 1fr; }
+main.login .sso { display: block; text-align: center; margin: 0; padding: 8px 12px; }
+main.login .or { text-align: center; color: var(--muted); margin: 14px 0; }
+main.login .err { color: var(--err); margin: 0 0 12px; }

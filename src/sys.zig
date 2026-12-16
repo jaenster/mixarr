@@ -113,6 +113,14 @@ pub fn accept(fd: fd_t) Error!fd_t {
     return @intCast(try check(linux.accept4(fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC)));
 }
 
+/// Accept with the peer's IPv4 address.
+pub fn acceptPeer(fd: fd_t) Error!struct { fd: fd_t, ip: [4]u8 } {
+    var sa: linux.sockaddr.in = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const c: fd_t = @intCast(try check(linux.accept4(fd, @ptrCast(&sa), &len, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC)));
+    return .{ .fd = c, .ip = @bitCast(sa.addr) };
+}
+
 /// Resolve host (IPv4) via libc getaddrinfo. Blocking, but only used for rare outbound calls.
 pub fn resolve4(host: []const u8) !u32 {
     var buf: [256]u8 = undefined;

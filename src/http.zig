@@ -17,9 +17,24 @@ pub const Request = struct {
     body: []const u8,
     headers: [][2][]const u8,
     arena: std.mem.Allocator,
+    /// IPv4 address of the TCP peer (the proxy, when there is one).
+    peer: [4]u8 = .{ 0, 0, 0, 0 },
 
     pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
         for (self.headers) |h| if (std.ascii.eqlIgnoreCase(h[0], name)) return h[1];
+        return null;
+    }
+
+    pub fn cookie(self: *const Request, name: []const u8) ?[]const u8 {
+        for (self.headers) |h| {
+            if (!std.ascii.eqlIgnoreCase(h[0], "cookie")) continue;
+            var it = std.mem.splitScalar(u8, h[1], ';');
+            while (it.next()) |part| {
+                const kv = std.mem.trim(u8, part, " ");
+                const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+                if (std.mem.eql(u8, kv[0..eq], name)) return kv[eq + 1 ..];
+            }
+        }
         return null;
     }
 
@@ -91,21 +106,36 @@ pub const Server = struct {
     h: Handler,
     listen_w: lp.Watch,
     streams: std.ArrayList(*Conn) = .empty,
+    /// Connections whose response comes later (see Conn.hold).
+    held: std.ArrayList(*Conn) = .empty,
+    next_serial: u64 = 1,
 
     pub fn init(self: *Server, loop: *lp.Loop, gpa: std.mem.Allocator, port: u16, h: Handler) !void {
         self.* = .{ .loop = loop, .gpa = gpa, .h = h, .listen_w = .{ .fd = try sys.listenTcp(port), .cb = onAccept } };
         try loop.add(&self.listen_w, lp.IN);
     }
 
+    /// The held connection with this serial, if it is still open. It is no longer held afterwards:
+    /// respond on it and then call `resumeInput`.
+    pub fn take(self: *Server, serial: u64) ?*Conn {
+        for (self.held.items, 0..) |c, i| if (c.serial == serial) {
+            _ = self.held.swapRemove(i);
+            c.held = false;
+            return c;
+        };
+        return null;
+    }
+
     fn onAccept(w: *lp.Watch, _: u32) void {
         const self: *Server = @fieldParentPtr("listen_w", w);
         while (true) {
-            const fd = sys.accept(w.fd) catch return;
+            const acc = sys.acceptPeer(w.fd) catch return;
+            const fd = acc.fd;
             const c = self.gpa.create(Conn) catch {
                 sys.close(fd);
                 continue;
             };
-            c.* = .{ .srv = self, .w = .{ .fd = fd, .cb = Conn.onEvent } };
+            c.* = .{ .srv = self, .w = .{ .fd = fd, .cb = Conn.onEvent }, .peer = acc.ip };
             self.loop.add(&c.w, lp.IN | lp.RDHUP) catch {
                 sys.close(fd);
                 self.gpa.destroy(c);
@@ -127,6 +157,12 @@ pub const Conn = struct {
     streaming: bool = false,
     /// Owner data for streams (e.g. which page is open). Freed by the owner in on_stream_close.
     user: ?*anyopaque = null,
+    peer: [4]u8 = .{ 0, 0, 0, 0 },
+    /// Waiting for an asynchronous response; further input is not processed meanwhile.
+    held: bool = false,
+    serial: u64 = 0,
+    /// Inside process(): a held request answered synchronously must not re-enter it.
+    in_process: bool = false,
 
     fn onEvent(w: *lp.Watch, ev: u32) void {
         const c: *Conn = @fieldParentPtr("w", w);
@@ -156,8 +192,29 @@ pub const Conn = struct {
         c.process();
     }
 
+    /// Answer this request later: returns a serial for `Server.take`. The request arena is freed
+    /// when the handler returns, so copy what the response needs.
+    pub fn hold(c: *Conn) u64 {
+        const s = c.srv.next_serial;
+        c.srv.next_serial += 1;
+        c.serial = s;
+        c.srv.held.append(c.srv.gpa, c) catch {
+            c.close();
+            return s;
+        };
+        c.held = true;
+        return s;
+    }
+
+    /// Continue with pipelined input after a held request was answered.
+    pub fn resumeInput(c: *Conn) void {
+        if (!c.closed and !c.in_process) c.process();
+    }
+
     fn process(c: *Conn) void {
-        while (!c.closed and !c.streaming) {
+        c.in_process = true;
+        defer c.in_process = false;
+        while (!c.closed and !c.streaming and !c.held) {
             const head_end = std.mem.indexOf(u8, c.in.items, "\r\n\r\n") orelse {
                 if (c.in.items.len > max_head) c.fail(431);
                 return;
@@ -172,6 +229,7 @@ pub const Conn = struct {
             const total = head_end + 4 + clen;
             if (c.in.items.len < total) return;
             req.body = c.in.items[head_end + 4 .. total];
+            req.peer = c.peer;
             if (req.header("connection")) |v| {
                 if (std.ascii.eqlIgnoreCase(v, "close")) c.close_after_flush = true;
             }
@@ -238,7 +296,12 @@ pub const Conn = struct {
     }
 
     pub fn redirect(c: *Conn, location: []const u8) void {
-        c.print("HTTP/1.1 303 See Other\r\nLocation: {s}\r\nContent-Length: 0\r\n\r\n", .{location});
+        c.redirectHeaders(location, "");
+    }
+
+    /// 303 with extra header lines (each ending in CRLF), e.g. Set-Cookie.
+    pub fn redirectHeaders(c: *Conn, location: []const u8, extra: []const u8) void {
+        c.print("HTTP/1.1 303 See Other\r\nLocation: {s}\r\nContent-Length: 0\r\n{s}\r\n", .{ location, extra });
         c.flush();
     }
 
@@ -284,6 +347,13 @@ pub const Conn = struct {
     pub fn close(c: *Conn) void {
         if (c.closed) return;
         c.closed = true;
+        if (c.held) {
+            for (c.srv.held.items, 0..) |s, i| if (s == c) {
+                _ = c.srv.held.swapRemove(i);
+                break;
+            };
+            c.held = false;
+        }
         if (c.streaming) {
             for (c.srv.streams.items, 0..) |s, i| if (s == c) {
                 _ = c.srv.streams.swapRemove(i);
