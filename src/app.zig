@@ -27,6 +27,8 @@ const StreamState = struct {
     query: []u8,
     host: []u8,
     last_hash: u64 = 0,
+    /// Hash of the session cookie that opened the stream; null for proxy-header users.
+    session: ?[64]u8 = null,
 };
 
 const max_probes = 2;
@@ -135,6 +137,24 @@ pub const App = struct {
         c.streamSend(out.items);
     }
 
+    /// Close the live streams whose session has ended (logout, password change, expiry); the page
+    /// is sent to the login form instead of silently going stale.
+    pub fn endStaleStreams(self: *App) void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var i: usize = self.server.streams.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = self.server.streams.items[i];
+            const st: *StreamState = @ptrCast(@alignCast(c.user orelse continue));
+            const h = st.session orelse continue;
+            if ((self.store.sessionUser(a, &h, auth.session_ttl) catch continue) != null) continue;
+            c.streamSend(login.toLoginEvent(a) catch continue);
+            c.close();
+        }
+    }
+
     fn onStreamClose(ctx: *anyopaque, c: *http.Conn) void {
         const self: *App = @ptrCast(@alignCast(ctx));
         const st: *StreamState = @ptrCast(@alignCast(c.user orelse return));
@@ -211,6 +231,7 @@ pub const App = struct {
                 const p = pageFor(r.path["/stream".len..]) orelse return c.respond(404, "text/plain", "no such page");
                 const st = try self.gpa.create(StreamState);
                 st.* = .{ .page = p, .query = try self.gpa.dupe(u8, ownQuery(a, r.query)), .host = try self.gpa.dupe(u8, host) };
+                if (r.cookie(auth.session_cookie)) |tok| st.session = auth.tokenHash(tok);
                 c.user = st;
                 c.startStream();
                 // Send the current state right away: the page may be stale (back/forward cache, reconnect).

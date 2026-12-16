@@ -128,6 +128,7 @@ pub const Provider = struct {
     authorization_endpoint: []const u8,
     token_endpoint: []const u8,
     end_session_endpoint: []const u8 = "",
+    jwks_uri: []const u8,
 };
 
 pub fn discoveryUrl(a: A, issuer: []const u8) ![]u8 {
@@ -142,6 +143,7 @@ pub fn parseDiscovery(a: A, body: []const u8) !Provider {
         .authorization_endpoint = str(root, "authorization_endpoint") orelse return error.BadDiscovery,
         .token_endpoint = str(root, "token_endpoint") orelse return error.BadDiscovery,
         .end_session_endpoint = str(root, "end_session_endpoint") orelse "",
+        .jwks_uri = str(root, "jwks_uri") orelse return error.BadDiscovery,
     };
 }
 
@@ -199,19 +201,20 @@ pub const Claims = struct {
     }
 };
 
-/// Validate the ID token from a token endpoint response and return its claims.
-/// The token comes straight from the token endpoint over TLS, which OpenID Connect Core 3.1.3.7
-/// accepts in place of checking its signature; issuer, audience, expiry and nonce are checked.
-pub fn parseTokenResponse(a: A, body: []const u8, issuer: []const u8, client_id: []const u8, nonce: []const u8, now: i64) !Claims {
+/// The ID token from a token endpoint response.
+pub fn idToken(a: A, body: []const u8) ![]const u8 {
     const root = try std.json.parseFromSliceLeaky(Value, a, body, .{});
     if (root != .object) return error.BadTokenResponse;
-    const id_token = str(root, "id_token") orelse return error.NoIdToken;
+    return str(root, "id_token") orelse error.NoIdToken;
+}
+
+/// Verify the ID token's signature against the provider's key set, then check issuer, audience,
+/// expiry and nonce, and return its claims.
+pub fn validateIdToken(a: A, id_token: []const u8, jwks: []const u8, issuer: []const u8, client_id: []const u8, nonce: []const u8, now: i64) !Claims {
+    try verifyJwt(a, id_token, jwks);
     var parts = std.mem.splitScalar(u8, id_token, '.');
     _ = parts.next();
-    const payload_b64 = parts.next() orelse return error.BadIdToken;
-    const payload = try a.alloc(u8, b64url.Decoder.calcSizeForSlice(payload_b64) catch return error.BadIdToken);
-    b64url.Decoder.decode(payload, payload_b64) catch return error.BadIdToken;
-    const c = try std.json.parseFromSliceLeaky(Value, a, payload, .{});
+    const c = try std.json.parseFromSliceLeaky(Value, a, try b64Decode(a, parts.next() orelse return error.BadIdToken), .{});
     if (c != .object) return error.BadIdToken;
 
     if (!std.mem.eql(u8, str(c, "iss") orelse "", issuer)) return error.WrongIssuer;
@@ -240,6 +243,79 @@ pub fn parseTokenResponse(a: A, body: []const u8, issuer: []const u8, client_id:
         .username = str(c, "preferred_username") orelse "",
         .groups = groups.items,
     };
+}
+
+fn b64Decode(a: A, s: []const u8) ![]u8 {
+    const out = try a.alloc(u8, b64url.Decoder.calcSizeForSlice(s) catch return error.BadBase64);
+    b64url.Decoder.decode(out, s) catch return error.BadBase64;
+    return out;
+}
+
+/// Check a JWS compact signature with the matching key from a JWKS document.
+/// Only asymmetric algorithms are accepted (RS256/384/512, ES256/384); "none" and HMAC never are.
+pub fn verifyJwt(a: A, jwt: []const u8, jwks: []const u8) !void {
+    const dot1 = std.mem.indexOfScalar(u8, jwt, '.') orelse return error.BadIdToken;
+    const dot2 = std.mem.lastIndexOfScalar(u8, jwt, '.') orelse return error.BadIdToken;
+    if (dot2 <= dot1) return error.BadIdToken;
+    const signed = jwt[0..dot2];
+    const sig = try b64Decode(a, jwt[dot2 + 1 ..]);
+    const header = try std.json.parseFromSliceLeaky(Value, a, try b64Decode(a, jwt[0..dot1]), .{});
+    if (header != .object) return error.BadIdToken;
+    const alg = str(header, "alg") orelse return error.BadIdToken;
+    const kid = str(header, "kid");
+
+    const set = try std.json.parseFromSliceLeaky(Value, a, jwks, .{});
+    if (set != .object) return error.BadJwks;
+    const keys = set.object.get("keys") orelse return error.BadJwks;
+    if (keys != .array) return error.BadJwks;
+    const want_kty: []const u8 = if (alg[0] == 'R') "RSA" else "EC";
+    for (keys.array.items) |k| {
+        if (k != .object) continue;
+        if (!std.mem.eql(u8, str(k, "kty") orelse "", want_kty)) continue;
+        if (kid) |id| if (!std.mem.eql(u8, str(k, "kid") orelse "", id)) continue;
+        if (str(k, "use")) |u| if (!std.mem.eql(u8, u, "sig")) continue;
+        if (str(k, "alg")) |ka| if (!std.mem.eql(u8, ka, alg)) continue;
+        return verifyWith(a, alg, k, signed, sig);
+    }
+    return error.UnknownKey;
+}
+
+fn verifyWith(a: A, alg: []const u8, k: Value, signed: []const u8, sig: []const u8) !void {
+    const H = std.crypto.hash.sha2;
+    if (std.mem.eql(u8, alg, "RS256")) return verifyRsa(a, k, signed, sig, H.Sha256);
+    if (std.mem.eql(u8, alg, "RS384")) return verifyRsa(a, k, signed, sig, H.Sha384);
+    if (std.mem.eql(u8, alg, "RS512")) return verifyRsa(a, k, signed, sig, H.Sha512);
+    if (std.mem.eql(u8, alg, "ES256")) return verifyEc(a, k, signed, sig, std.crypto.sign.ecdsa.EcdsaP256Sha256, "P-256");
+    if (std.mem.eql(u8, alg, "ES384")) return verifyEc(a, k, signed, sig, std.crypto.sign.ecdsa.EcdsaP384Sha384, "P-384");
+    return error.UnsupportedAlgorithm;
+}
+
+fn verifyRsa(a: A, k: Value, signed: []const u8, sig: []const u8, comptime Hash: type) !void {
+    const rsa = std.crypto.Certificate.rsa;
+    var n = try b64Decode(a, str(k, "n") orelse return error.BadJwks);
+    while (n.len > 0 and n[0] == 0) n = n[1..];
+    const e = try b64Decode(a, str(k, "e") orelse return error.BadJwks);
+    const pk = rsa.PublicKey.fromBytes(e, n) catch return error.BadJwks;
+    if (sig.len != n.len) return error.BadSignature;
+    switch (n.len) {
+        inline 256, 384, 512 => |len| rsa.PKCS1v1_5Signature.verify(len, sig[0..len], signed, pk, Hash) catch return error.BadSignature,
+        else => return error.UnsupportedKeySize,
+    }
+}
+
+fn verifyEc(a: A, k: Value, signed: []const u8, sig: []const u8, comptime Ecdsa: type, crv: []const u8) !void {
+    if (!std.mem.eql(u8, str(k, "crv") orelse "", crv)) return error.BadJwks;
+    const x = try b64Decode(a, str(k, "x") orelse return error.BadJwks);
+    const y = try b64Decode(a, str(k, "y") orelse return error.BadJwks);
+    const flen = Ecdsa.Signature.encoded_length / 2;
+    if (x.len != flen or y.len != flen or sig.len != 2 * flen) return error.BadSignature;
+    var sec1: [1 + 2 * flen]u8 = undefined;
+    sec1[0] = 4;
+    @memcpy(sec1[1 .. 1 + flen], x);
+    @memcpy(sec1[1 + flen ..], y);
+    const pk = Ecdsa.PublicKey.fromSec1(&sec1) catch return error.BadJwks;
+    const s = Ecdsa.Signature.fromBytes(sig[0 .. 2 * flen].*);
+    s.verify(signed, pk) catch return error.BadSignature;
 }
 
 /// One user, email or group per line; empty means everyone the provider lets through.
@@ -293,7 +369,7 @@ test "pkce, authorize url, next" {
     try t.expectEqualStrings("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", &pkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const u = try authorizeUrl(arena.allocator(), .{ .issuer = "x", .authorization_endpoint = "https://idp/authorize/", .token_endpoint = "" }, "cid", "https://m.example/auth/callback", "st", "no", "ch");
+    const u = try authorizeUrl(arena.allocator(), .{ .issuer = "x", .authorization_endpoint = "https://idp/authorize/", .token_endpoint = "", .jwks_uri = "" }, "cid", "https://m.example/auth/callback", "st", "no", "ch");
     try t.expectEqualStrings("https://idp/authorize/?response_type=code&client_id=cid&redirect_uri=https%3A%2F%2Fm.example%2Fauth%2Fcallback&scope=openid%20profile%20email&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256", u);
     try t.expectEqualStrings("/movies?x=1", safeNext("/movies?x=1"));
     try t.expectEqualStrings("/", safeNext("//evil.example"));
@@ -301,30 +377,64 @@ test "pkce, authorize url, next" {
     try t.expectEqualStrings("/", safeNext("https://evil.example"));
 }
 
-test "id token validation" {
+test "id token signature and claims" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const payload = "{\"iss\":\"https://idp/app/\",\"aud\":\"cid\",\"exp\":2000,\"nonce\":\"n1\",\"sub\":\"abc\",\"preferred_username\":\"jan\",\"email\":\"j@x\",\"groups\":[\"media\"]}";
-    var enc: [512]u8 = undefined;
-    const p64 = b64url.Encoder.encode(&enc, payload);
-    const body = try std.fmt.allocPrint(a, "{{\"access_token\":\"x\",\"id_token\":\"eyJhbGciOiJSUzI1NiJ9.{s}.sig\"}}", .{p64});
-    const c = try parseTokenResponse(a, body, "https://idp/app/", "cid", "n1", 1000);
+    // RS256 token and key set generated with a throwaway 2048-bit key.
+    const jwt = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lkcC9hcHAvIiwiYXVkIjoiY2lkIiwiZXhwIjoyMDAwLCJub25jZSI6Im4xIiwic3ViIjoiYWJjIiwicHJlZmVycmVkX3VzZXJuYW1lIjoiamFuIiwiZW1haWwiOiJqQHgiLCJncm91cHMiOlsibWVkaWEiXX0.OL-yyqxnUA5tVcOWpMe27uumCBgxjhcBqOWNPKD9DA7gMNbabS4W6cTfo-FwpJ1BssRqdq8wTYFdq2hmiStJztf4HY7zHfZ18zJNKv0lYiiYFXckdqHZMkJd4sJXpTtBh4xdMUk8GOoXl_G4YfKl68t8g9Y7zFIXSe2BSIEqGjqiqCeA2VseNb-ipk0lEqe7vDPhn-8wWw7rSyLGyt-IHn0a5mgpKv1TzViQozW8Ru07D9AVhpkinHaOXb5WtoZV7cWfEZKdvzmY4mhkM7RxSpRBQP8SM7zoPzPvqjIgNb0nifFpFtB9knLm4aF2AUyocHL2gwtBjRxskplDYWcuSQ";
+    const jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"other\",\"use\":\"sig\",\"n\":\"iBXeSNtwq0BmIeUtjzvs_7p0imAw5X2rnYwBtDUJ9mfbFNpg8YqQLbp5u5xojoM7qz9Wx9HUsLuOp7E10Zkj9AyYvnC5myu6hyzF5O247GxgZy8IxTAncN0lafMMs3LsixTo6hxxjqiL4bWxJwtGZWUhKZh9JDo9pEKnTx55DN13IKc4A-cMi1Be-Y3SJU24saNeJN2bTVywHMAwBU82EFeELl9O15OGOEAPLr6ur-s7LC_5JB3cHenLvRq5R-prCvmUtffTf7Jte1A4WPfZ1bvocqfXRSLks-2OaBc7dJ6uSf80sNptEx_ESkfpXNHrdS0A-rAAkrXrtgumrRh9VQ\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"iBXeSNtwq0BmIeUtjzvs_7p0imAw5X2rnYwBtDUJ9mfbFNpg8YqQLbp5u5xojoM7qz9Wx9HUsLuOp7E10Zkj9AyYvnC5myu6hyzF5O247GxgZy8IxTAncN0lafMMs3LsixTo6hxxjqiL4bWxJwtGZWUhKZh9JDo9pEKnTx55DN13IKc4A-cMi1Be-Y3SJU24saNeJN2bTVywHMAwBU82EFeELl9O15OGOEAPLr6ur-s7LC_5JB3cHenLvRq5R-prCvmUtffTf7Jte1A4WPfZ1bvocqfXRSLks-2OaBc7dJ6uSf80sNptEx_ESkfpXNHrdS0A-rAAkrXrtgumrRh9VQ\",\"e\":\"AQAB\"}]}";
+    const c = try validateIdToken(a, jwt, jwks, "https://idp/app/", "cid", "n1", 1000);
     try t.expectEqualStrings("jan", c.display());
     try t.expect(allowed(c, ""));
     try t.expect(allowed(c, "someone\nMedia"));
     try t.expect(allowed(c, "J@X"));
     try t.expect(!allowed(c, "admins\nother"));
-    try t.expectError(error.WrongIssuer, parseTokenResponse(a, body, "https://evil/", "cid", "n1", 1000));
-    try t.expectError(error.WrongAudience, parseTokenResponse(a, body, "https://idp/app/", "other", "n1", 1000));
-    try t.expectError(error.WrongNonce, parseTokenResponse(a, body, "https://idp/app/", "cid", "n2", 1000));
-    try t.expectError(error.Expired, parseTokenResponse(a, body, "https://idp/app/", "cid", "n1", 3000));
+    try t.expectError(error.WrongIssuer, validateIdToken(a, jwt, jwks, "https://evil/", "cid", "n1", 1000));
+    try t.expectError(error.WrongAudience, validateIdToken(a, jwt, jwks, "https://idp/app/", "other", "n1", 1000));
+    try t.expectError(error.WrongNonce, validateIdToken(a, jwt, jwks, "https://idp/app/", "cid", "n2", 1000));
+    try t.expectError(error.Expired, validateIdToken(a, jwt, jwks, "https://idp/app/", "cid", "n1", 3000));
+
+    // A changed payload with the original signature.
+    const dot1 = std.mem.indexOfScalar(u8, jwt, '.').?;
+    const dot2 = std.mem.lastIndexOfScalar(u8, jwt, '.').?;
+    var enc: [512]u8 = undefined;
+    const forged_payload = b64url.Encoder.encode(&enc, "{\"iss\":\"https://idp/app/\",\"aud\":\"cid\",\"exp\":2000,\"nonce\":\"n1\",\"sub\":\"root\"}");
+    const forged = try std.fmt.allocPrint(a, "{s}.{s}{s}", .{ jwt[0..dot1], forged_payload, jwt[dot2..] });
+    try t.expectError(error.BadSignature, verifyJwt(a, forged, jwks));
+    // alg=none and HMAC are refused whatever the key set says.
+    const none = try std.fmt.allocPrint(a, "eyJhbGciOiJub25lIn0.{s}.", .{forged_payload});
+    try t.expectError(error.UnknownKey, verifyJwt(a, none, jwks));
+    const hs = try std.fmt.allocPrint(a, "eyJhbGciOiJIUzI1NiJ9.{s}.c2ln", .{forged_payload});
+    try t.expectError(error.UnknownKey, verifyJwt(a, hs, "{\"keys\":[{\"kty\":\"oct\",\"k\":\"c2VjcmV0\"}]}"));
+    // Unknown key id.
+    try t.expectError(error.UnknownKey, verifyJwt(a, jwt, "{\"keys\":[]}"));
+}
+
+test "es256 signature" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const E = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+    const kp = E.KeyPair.generate(std.testing.io);
+    var enc: [256]u8 = undefined;
+    const signed = try std.fmt.allocPrint(a, "{s}.{s}", .{ b64url.Encoder.encode(&enc, "{\"alg\":\"ES256\"}"), "e30" });
+    const sig = try kp.sign(signed, null);
+    const sec1 = kp.public_key.toUncompressedSec1();
+    var xb: [64]u8 = undefined;
+    var yb: [64]u8 = undefined;
+    var sb: [128]u8 = undefined;
+    const jwks = try std.fmt.allocPrint(a, "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"{s}\",\"y\":\"{s}\"}}]}}", .{ b64url.Encoder.encode(&xb, sec1[1..33]), b64url.Encoder.encode(&yb, sec1[33..65]) });
+    const jwt = try std.fmt.allocPrint(a, "{s}.{s}", .{ signed, b64url.Encoder.encode(&sb, &sig.toBytes()) });
+    try verifyJwt(a, jwt, jwks);
+    const bad = try std.fmt.allocPrint(a, "{s}x.{s}", .{ signed, b64url.Encoder.encode(&sb, &sig.toBytes()) });
+    try t.expectError(error.BadSignature, verifyJwt(a, bad, jwks));
 }
 
 test "discovery" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const p = try parseDiscovery(arena.allocator(), "{\"issuer\":\"https://idp/application/o/mixarr/\",\"authorization_endpoint\":\"https://idp/application/o/authorize/\",\"token_endpoint\":\"https://idp/application/o/token/\",\"end_session_endpoint\":\"https://idp/application/o/mixarr/end-session/\"}");
+    const p = try parseDiscovery(arena.allocator(), "{\"issuer\":\"https://idp/application/o/mixarr/\",\"authorization_endpoint\":\"https://idp/application/o/authorize/\",\"token_endpoint\":\"https://idp/application/o/token/\",\"jwks_uri\":\"https://idp/application/o/mixarr/jwks/\",\"end_session_endpoint\":\"https://idp/application/o/mixarr/end-session/\"}");
     try t.expectEqualStrings("https://idp/application/o/token/", p.token_endpoint);
     try t.expectEqualStrings("https://idp/application/o/mixarr/.well-known/openid-configuration", try discoveryUrl(arena.allocator(), "https://idp/application/o/mixarr/"));
 }

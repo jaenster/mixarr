@@ -92,9 +92,20 @@ pub fn user(app: *App, r: *const http.Request) !?[]const u8 {
     return null;
 }
 
-/// Not signed in: pages go to the login page, everything else gets a 401.
+/// Datastar event that sends the page to the login form, coming back to where it was.
+pub fn toLoginEvent(a: A) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try @import("ds.zig").patchElements(a, &out, "<script data-effect=\"el.remove()\">location.href='/login?next='+encodeURIComponent(location.pathname+location.search)</script>", .{ .selector = "body", .mode = .append });
+    return out.items;
+}
+
+/// Not signed in: pages go to the login page, live streams get a redirect event, the rest a 401.
 pub fn deny(c: *http.Conn, r: *const http.Request) !void {
     const a = r.arena;
+    if (std.mem.startsWith(u8, r.path, "/stream/")) {
+        c.close_after_flush = true;
+        return c.respondHeaders(200, "text/event-stream", try toLoginEvent(a), "Cache-Control: no-cache\r\n");
+    }
     if (std.mem.eql(u8, r.method, "GET") and !std.mem.startsWith(u8, r.path, "/stream/")) {
         const next = if (r.query.len > 0) try std.fmt.allocPrint(a, "{s}?{s}", .{ r.path, r.query }) else r.path;
         return c.redirect(try std.fmt.allocPrint(a, "/login?next={s}", .{try auth.urlEncode(a, next)}));
@@ -121,7 +132,13 @@ pub fn route(app: *App, c: *http.Conn, r: *http.Request) !bool {
     const get = std.mem.eql(u8, r.method, "GET");
     if (std.mem.eql(u8, r.path, "/login")) {
         if (get) {
-            try loginPage(app, c, r, "", auth.safeNext(try queryParam(r, "next")));
+            const next = auth.safeNext(try queryParam(r, "next"));
+            // Another tab may have signed in meanwhile.
+            if (try user(app, r) != null) {
+                c.redirect(next);
+                return true;
+            }
+            try loginPage(app, c, r, "", next);
         } else {
             if (!sameOrigin(r)) c.respond(403, "text/plain", "cross-site request refused") else try passwordLogin(app, c, r);
         }
@@ -204,6 +221,7 @@ pub fn logout(app: *App, c: *http.Conn, r: *const http.Request) !void {
     if (r.cookie(auth.session_cookie)) |tok| {
         const h = auth.tokenHash(tok);
         try app.store.deleteSession(&h);
+        app.endStaleStreams();
     }
     c.redirectHeaders("/login", try sessionCookie(app, a, r, "", 0));
 }
@@ -237,6 +255,8 @@ const Wait = struct {
     nonce: []u8 = &.{},
     /// Discovery: the public base URL for the redirect URI.
     base: []u8 = &.{},
+    /// Code exchange: the ID token while the provider's keys are fetched.
+    id_token: []u8 = &.{},
     https: bool,
 
     fn create(app: *App, c: *http.Conn, next: []const u8, https: bool) !*Wait {
@@ -249,6 +269,7 @@ const Wait = struct {
         w.app.gpa.free(w.next);
         w.app.gpa.free(w.nonce);
         w.app.gpa.free(w.base);
+        w.app.gpa.free(w.id_token);
         w.app.gpa.destroy(w);
     }
 };
@@ -358,7 +379,37 @@ fn oidcCallback(app: *App, c: *http.Conn, r: *const http.Request) !void {
     }, 15, w, onToken);
 }
 
+fn loginError(app: *App, c: *http.Conn, a: A, status: u16, err: []const u8, next: []const u8) void {
+    const o = loginOpts(app, a);
+    c.respondHeaders(status, "text/html; charset=utf-8", ui.loginPage(a, err, next, o.password, setting(app, a, "auth_user"), o.oidc_name) catch "error", "Cache-Control: no-store\r\n");
+}
+
+/// Token endpoint answered: fetch the provider's current keys to check the ID token's signature.
+/// Fetched on every login, so key rotation needs no cache invalidation.
 fn onToken(ctx: *anyopaque, status: u16, body: []const u8) void {
+    const w: *Wait = @ptrCast(@alignCast(ctx));
+    const app = w.app;
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const err: []const u8 = blk: {
+        if (status != 200) {
+            log.warn("oidc token exchange failed: HTTP {d}: {s}", .{ status, body[0..@min(body.len, 300)] });
+            break :blk if (status == 0) "The identity provider could not be reached." else "The identity provider did not accept the sign-in (check the client ID, secret and redirect URI).";
+        }
+        const tok = auth.idToken(a, body) catch break :blk "The identity provider sent no ID token.";
+        const p = app.provider orelse break :blk "Single sign-on was reconfigured. Try again.";
+        w.id_token = app.gpa.dupe(u8, tok) catch break :blk "out of memory";
+        hclient.fetch(&app.loop, app.gpa, .{ .url = p.jwks_uri }, 15, w, onJwks);
+        return;
+    };
+    defer w.destroy();
+    const c = app.server.take(w.serial) orelse return;
+    defer c.resumeInput();
+    loginError(app, c, a, 401, err, w.next);
+}
+
+fn onJwks(ctx: *anyopaque, status: u16, body: []const u8) void {
     const w: *Wait = @ptrCast(@alignCast(ctx));
     defer w.destroy();
     const app = w.app;
@@ -368,13 +419,10 @@ fn onToken(ctx: *anyopaque, status: u16, body: []const u8) void {
     const c = app.server.take(w.serial) orelse return;
     defer c.resumeInput();
     const err: []const u8 = blk: {
-        if (status != 200) {
-            log.warn("oidc token exchange failed: HTTP {d}: {s}", .{ status, body[0..@min(body.len, 300)] });
-            break :blk if (status == 0) "The identity provider could not be reached." else "The identity provider did not accept the sign-in (check the client ID, secret and redirect URI).";
-        }
+        if (status != 200) break :blk "The identity provider's signing keys could not be fetched.";
         const cfg = oidcConfig(app, a) orelse break :blk "Single sign-on is not set up.";
         const p = app.provider orelse break :blk "Single sign-on was reconfigured. Try again.";
-        const claims = auth.parseTokenResponse(a, body, p.issuer, cfg.client_id, w.nonce, sys.nowSec()) catch |e| {
+        const claims = auth.validateIdToken(a, w.id_token, body, p.issuer, cfg.client_id, w.nonce, sys.nowSec()) catch |e| {
             log.warn("oidc id token rejected: {s}", .{@errorName(e)});
             break :blk "The identity provider's answer could not be verified.";
         };
@@ -394,7 +442,7 @@ fn onToken(ctx: *anyopaque, status: u16, body: []const u8) void {
         c.redirectHeaders(w.next, hdrs);
         return;
     };
-    c.respondHeaders(401, "text/html; charset=utf-8", ui.loginPage(a, err, w.next, loginOpts(app, a).password, setting(app, a, "auth_user"), loginOpts(app, a).oidc_name) catch "error", "Cache-Control: no-store\r\n");
+    loginError(app, c, a, 401, err, w.next);
 }
 
 // ---------------------------------------------------------------- settings
@@ -417,6 +465,7 @@ pub fn saveSettings(app: *App, c: *http.Conn, r: *http.Request) !void {
             try st.setSetting("auth_hash", try auth.hashPassword(a, pw, app.io));
             // Sign out every other password session; this browser gets a fresh one.
             try st.deleteSessions("password");
+            app.endStaleStreams();
             const tok = try auth.randomHex(a, 32);
             const h = auth.tokenHash(tok);
             try st.createSession(&h, setting(app, a, "auth_user"), "password", auth.session_ttl);

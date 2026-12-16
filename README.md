@@ -62,10 +62,10 @@ MIXARR_CONTROLLER=mixarr-host:7881 MIXARR_TOKEN=<from the Workers page> mixarr w
 Everything except the webhooks (which have their own token), `/ping` and static files needs a login. Mixarr supports three ways in, configured under **Settings > Security**:
 
 - **Password.** On first start Mixarr creates the user `admin` with a random password and writes it to the log, unless you set `MIXARR_PASSWORD`. Passwords are stored as argon2id hashes. After 5 failed attempts an address is locked out for 5 minutes. Forgot it? Run `mixarr reset-password` in the container.
-- **Single sign-on (OpenID Connect).** Works with Authentik, Authelia, Keycloak, Pocket ID, Zitadel and other providers. Create a confidential client with the redirect URI shown on the Security page, then enter the issuer URL, client ID and secret. Mixarr uses the authorization code flow with PKCE, and you can limit access to listed users, emails or groups. Once single sign-on works, password login can be turned off.
+- **Single sign-on (OpenID Connect).** Works with Authentik, Authelia, Keycloak, Pocket ID, Zitadel and other providers. Create a confidential client with the redirect URI shown on the Security page, then enter the issuer URL, client ID and secret. Mixarr uses the authorization code flow with PKCE and checks the ID token's signature against the provider's published keys (RS256/384/512, ES256/384). You can limit access to listed users, emails or groups. Once single sign-on works, password login can be turned off.
 - **Reverse proxy header.** For forward auth (Authentik proxy outpost, Authelia, oauth2-proxy), Mixarr can take the user from a header such as `X-authentik-username`. It only believes that header, and `X-Forwarded-For`/`-Proto`, from the addresses in `MIXARR_TRUSTED_PROXIES` (comma separated, CIDR allowed).
 
-Sessions last 30 days and are extended while used. POST requests from other sites are refused.
+Sessions last 30 days and are extended while used. Signing out or changing the password also ends the live updates of open pages, which then go to the login form. POST requests from other sites are refused.
 
 ## Building and testing
 
