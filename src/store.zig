@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Persistent state: schema and typed queries.
 const std = @import("std");
 const Db = @import("db.zig").Db;

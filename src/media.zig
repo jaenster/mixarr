@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Pure media logic: ffprobe parsing, device profiles, track planning and ffmpeg argument building.
 const std = @import("std");
 const Allocator = std.mem.Allocator;

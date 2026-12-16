@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Thin, error-returning wrappers over raw Linux syscalls.
 const std = @import("std");
 pub const linux = std.os.linux;

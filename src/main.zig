@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 const std = @import("std");
 const sys = @import("sys.zig");
 const media = @import("media.zig");

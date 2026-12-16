@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Media servers (Emby, Jellyfin, Plex): after Mixarr replaced a file, ask the server to
 //! rescan exactly that file so the added track shows up without a full library scan.
 

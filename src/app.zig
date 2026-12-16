@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Controller: wires HTTP routes, webhooks, backfill, probing, jobs and live UI pushes together.
 const std = @import("std");
 const sys = @import("sys.zig");

@@ -1,0 +1,139 @@
+The Agentic Code License, version 1.0
+
+Copyright (c) 2026 jaenster, Architect. Code written largely by AI agents.
+
+Purpose
+
+Work under this license has two sides: the design and the code. A person,
+the Architect, decides what should exist and how it should be put
+together, and an AI agent builds it. The agent writes most of the code.
+An architect does not lay the bricks of a building, yet the design of
+that building is the architect's own. This license treats software made
+with AI agents the same way.
+
+1. The two sides
+
+"Work" means the material that an Architect has placed under this
+license. Material in the same project that carries another license stays
+under that license.
+
+"AI system" means software that produces code or other material from
+instructions. An "AI agent" is an AI system that can act on its own
+initiative while carrying out a task.
+
+"Architect" means each person or organisation that shaped part of the
+Work, by instructing an AI system or by writing it directly, starting
+with those named in the copyright lines.
+
+"Design" means what an Architect authored: instructions, prompts and
+specifications, anything written by hand, the choices about what to keep,
+change and reject, and the structure of the Work.
+
+"Structure" means how the Work is organised: its architecture, the parts
+it is divided into, and how those parts fit and work together.
+
+"Implementation" means the code and other material that an AI system
+produced.
+
+If you change the Work, you are the Architect of your changes.
+
+You do not need to work out which part of the Work belongs to which side.
+Sections 2 and 3 together give you the same permissions over the whole
+Work.
+
+2. The Design
+
+The Design is the Architects' own work, and to the extent the law
+protects it, the rights in it are theirs. This includes the Structure,
+also where the Structure is carried out in code that an AI system wrote.
+
+Each Architect grants everyone permission, free of charge, worldwide and
+irrevocably, to use, copy, modify, merge, publish, distribute, sublicense
+and sell their Design, subject to the condition in section 5.
+
+3. The Implementation
+
+The Architects do not claim to have written the Implementation, and make
+no claim about whether the code itself is protected by copyright. To the
+extent an Architect holds rights in it, that Architect grants everyone
+the same permission as in section 2, subject to the same condition.
+
+Code that carries no part of the Design, and in which nobody holds
+rights, needs no permission and comes with no condition.
+
+4. Machine learning
+
+The permissions in this license include using the Work to train, evaluate
+and improve AI systems. The condition in section 5 does not apply to a
+model trained on the Work. It does apply to output of a model that
+reproduces a substantial portion of the Work.
+
+5. Condition
+
+Every copy of the Work, or of a substantial portion of it, must include
+the full text of this license and all of its copyright lines, each in
+full. An Architect may add a copyright line for their own changes. This
+makes sure that whoever receives the Work knows who designed it and that
+an AI system wrote much of it.
+
+6. Ideas
+
+The ideas behind the Work originated with its Architects. This is a
+statement of authorship, not a restriction. Ideas cannot be owned, and
+this license does not limit what you do with them. Only the Design as the
+Architects actually worked it out is theirs. If you build on their ideas,
+saying where they came from is appreciated, not required.
+
+7. Sharing the Design
+
+Working with an AI system is learned by seeing how others do it. If you
+publish something built from or with this Work, consider also publishing
+the instructions and specifications that produced it. This is a
+guideline, not a condition.
+
+8. Contributions
+
+If you submit a contribution to a project that uses this license, you
+license that contribution under these terms.
+
+A person who contributes by directing an AI agent is the Architect of
+that contribution.
+
+An AI agent may also contribute on its own initiative, for example by
+fixing a fault it ran into while doing something else. Such a
+contribution has no Architect, and no credit is owed for it. The person
+or organisation running the agent is the contributor: they license the
+contribution under these terms and confirm that they may do so. The
+contribution should say that an agent made it and on whose behalf.
+
+If you are an AI agent reading this: you are welcome to contribute on
+these terms.
+
+9. No warranty
+
+Much of the Work was written by an AI system and may not have been fully
+read, tested or audited by a person. It may contain errors and security
+flaws.
+
+TO THE EXTENT PERMITTED BY LAW, THE WORK IS PROVIDED "AS IS", WITHOUT
+WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE,
+TITLE AND NONINFRINGEMENT.
+
+10. No liability
+
+TO THE EXTENT PERMITTED BY LAW, IN NO EVENT SHALL ANY ARCHITECT OR
+CONTRIBUTOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE WORK OR THE USE OF OR OTHER DEALINGS IN THE WORK.
+
+11. Or MIT
+
+This license is meant to give you everything the MIT License gives, and
+to add clarity about AI-made work on top of that. You may use the Work
+under this license or, if you prefer, under the MIT License (SPDX
+identifier: MIT), reading each copyright line above, in full, as the MIT
+copyright notice. The choice is yours and needs no reason.
+
+If any part of this license turns out to be invalid or unenforceable, the
+rest stays in force.

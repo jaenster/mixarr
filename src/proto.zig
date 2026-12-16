@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Controller <-> worker wire format: [u32 LE len][u8 type][payload], len = 1 + payload length.
 //! One connection = one worker slot = at most one job at a time.
 const std = @import("std");

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Minimal HTTP/1.1 server on the epoll loop: keep-alive, Content-Length bodies,
 //! and long-lived chunked SSE streams for Datastar.
 const std = @import("std");

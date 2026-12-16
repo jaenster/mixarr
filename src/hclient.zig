@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Tiny async HTTP/1.1 client (plain http, for *arr APIs on the LAN). One request per connection.
 const std = @import("std");
 const sys = @import("sys.zig");

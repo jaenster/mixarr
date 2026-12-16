@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Datastar SSE events (hand-rolled; the protocol is two event types).
 const std = @import("std");
 

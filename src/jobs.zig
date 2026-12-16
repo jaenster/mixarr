@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Controller-side job execution.
 //! probe -> plan -> encode (local single pass, or remote: extract | worker | mux) -> verify -> atomic replace.
 const std = @import("std");

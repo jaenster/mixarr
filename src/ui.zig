@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Server-rendered HTML. Pages render a <main id="main"> that is both served in full page loads
 //! and pushed again over the page's Datastar SSE stream whenever its data changes.
 const std = @import("std");

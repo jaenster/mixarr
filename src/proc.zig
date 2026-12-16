@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Child processes (ffmpeg/ffprobe) driven by the event loop.
 //! fds: 0 stdin (optional pipe), 1 stdout (optional pipe), 2 stderr (tail kept), 3 `-progress` pipe.
 //! Exit is observed through a pidfd in epoll: no SIGCHLD, no polling.

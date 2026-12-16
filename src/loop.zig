@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Single-threaded epoll event loop. Blocks indefinitely in epoll_wait when idle:
 //! no timers, no polling, zero wakeups unless an fd becomes ready.
 const std = @import("std");

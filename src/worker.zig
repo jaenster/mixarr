@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Worker mode: connects out to the controller, receives source audio, encodes, streams the result back.
 //! Needs no access to the media share. Each slot is its own connection.
 const std = @import("std");

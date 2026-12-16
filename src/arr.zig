@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Sonarr/Radarr payloads: webhooks (Connect -> Webhook) and API listings for backfill.
 const std = @import("std");
 const A = std.mem.Allocator;

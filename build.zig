@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {

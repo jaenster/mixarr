@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Minimal SQLite binding (hand-written externs, no translate-c).
 const std = @import("std");
 

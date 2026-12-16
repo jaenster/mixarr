@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Agentic-Code-1.0 OR MIT
 //! Framed, flow-controlled socket shared by the controller (per worker slot) and the worker.
 const std = @import("std");
 const sys = @import("sys.zig");
